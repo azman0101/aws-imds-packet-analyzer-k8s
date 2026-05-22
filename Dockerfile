@@ -2,7 +2,7 @@ FROM ubuntu:26.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Install build dependencies
+# Install build dependencies.
 RUN apt-get update && apt-get install -y \
     bison build-essential cmake flex git libedit-dev \
     libllvm14 llvm-14-dev libclang-14-dev python3 python3-dev zlib1g-dev \
