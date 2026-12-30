@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: DaemonSet
 metadata:
   name: aws-imds-packet-analyzer
-  namespace: eric
+  namespace: default
   labels:
     app: aws-imds-packet-analyzer
 spec:
@@ -70,6 +70,6 @@ spec:
 # apiVersion: v1
 # kind: Namespace
 # metadata:
-#   name: eric
+#   name: default
 #   labels:
-#     name: eric
+#     name: default

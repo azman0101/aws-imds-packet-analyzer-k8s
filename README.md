@@ -31,9 +31,9 @@ docker push ghcr.io/azman0101/aws-imds-packet-analyzer:latest
 Deploy to Kubernetes
 
 ```bash
-kubectl create namespace eric # if it does not exist
+kubectl create namespace default # if it does not exist
 kubectl apply -f daemonset.yaml
-kubectl rollout status -n eric daemonset/aws-imds-packet-analyzer
+kubectl rollout status -n default daemonset/aws-imds-packet-analyzer
 ```
 
 If your image is private, create the pull secret that `daemonset.yaml` refers to, with a GitHub token that only has the `read:packages` scope. The token is read from the keyboard and stdin, so that it is neither in the shell history nor in a file:
@@ -42,7 +42,7 @@ If your image is private, create the pull secret that `daemonset.yaml` refers to
 GHCR_USER=your-github-username
 printf 'Token: '; read -rs GHCR_TOKEN; echo
 printf '{"auths":{"ghcr.io":{"username":"%s","password":"%s"}}}' "$GHCR_USER" "$GHCR_TOKEN" |
-  kubectl create secret generic ghcr-pull-secret -n eric \
+  kubectl create secret generic ghcr-pull-secret -n default \
     --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin
 unset GHCR_TOKEN
 ```
@@ -53,9 +53,9 @@ On EC2 nodes, once the DaemonSet runs:
 
 ```bash
 kubectl apply -f k8s/
-kubectl logs -n eric imdsv1-demo-pod # the instance ID, or HTTP 401 if the instance requires IMDSv2
-kubectl logs -n eric imdsv2-demo-pod
-kubectl logs -n eric -l app=aws-imds-packet-analyzer --since=5m --tail=-1 | grep curl
+kubectl logs -n default imdsv1-demo-pod # the instance ID, or HTTP 401 if the instance requires IMDSv2
+kubectl logs -n default imdsv2-demo-pod
+kubectl logs -n default -l app=aws-imds-packet-analyzer --since=5m --tail=-1 | grep curl
 kubectl delete -f k8s/
 ```
 
@@ -121,14 +121,14 @@ export LITELLM_API_KEY=... # e.g. from the macOS keychain
 export LITELLM_BASE_URL=https://litellm.example.com
 
 # Try it from your computer
-kubectl logs -n eric -l app=aws-imds-packet-analyzer --since=24h --tail=-1 | python3 imds_ai_triage.py -
+kubectl logs -n default -l app=aws-imds-packet-analyzer --since=24h --tail=-1 | python3 imds_ai_triage.py -
 
 # Deploy it. The key is read from stdin, so that it does not appear in the process list.
 printf '%s\n' "LITELLM_MODEL=$LITELLM_MODEL" "LITELLM_API_KEY=$LITELLM_API_KEY" "LITELLM_BASE_URL=$LITELLM_BASE_URL" |
-  kubectl create secret generic imds-ai-litellm -n eric --from-env-file=/dev/stdin
+  kubectl create secret generic imds-ai-litellm -n default --from-env-file=/dev/stdin
 kubectl apply -f ai-triage.yaml
-kubectl create job -n eric --from=cronjob/imds-ai-triage imds-ai-triage-now
-kubectl logs -n eric -f job/imds-ai-triage-now
+kubectl create job -n default --from=cronjob/imds-ai-triage imds-ai-triage-now
+kubectl logs -n default -f job/imds-ai-triage-now
 ```
 
 Supply chain
