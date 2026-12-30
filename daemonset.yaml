@@ -19,6 +19,15 @@ spec:
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
+      # Fargate runs neither DaemonSets nor privileged pods, and the toleration below also covers the taint of its nodes.
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: eks.amazonaws.com/compute-type
+                operator: NotIn
+                values: ["fargate"]
       tolerations:
       - operator: "Exists"
       imagePullSecrets:
