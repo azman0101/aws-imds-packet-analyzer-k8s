@@ -52,6 +52,7 @@ class EventTest(unittest.TestCase):
 
     def setUp(self):
         imds_snoop.token_states.clear()
+        imds_snoop.v2_usages.clear()
 
     def capture_event(self, pkt, **fields):
         """Return the log records and everything printed on stdout."""
@@ -109,6 +110,28 @@ class EventTest(unittest.TestCase):
         self.context(V2_REQUEST)
         self.context(put)
         self.assertIn("token=used", self.context(V1_REQUEST))
+
+    def test_v2_usage(self):
+        def levels(*args, **fields):
+            return [r.levelname for r in self.capture_event(*args, **fields)[0]]
+
+        self.assertEqual(levels(V2_REQUEST), ["DEBUG"])
+        with mock.patch.object(imds_snoop, "LOG_V2_USAGE", True):
+            request = V2_REQUEST.replace(b"GET / ", b"GET /latest/x?q=synthetic-secret ").replace(
+                b"\r\n\r\n", b"\r\nAuthorization: synthetic-secret\r\nUser-Agent: sdk/1\r\n\r\n")
+            records, stdout = self.capture_event(request)
+            self.assertEqual([r.levelname for r in records], ["INFO", "DEBUG"])
+            message = records[0].getMessage()
+            self.assertTrue(message.endswith(" usage: get /latest/x http/1.1, user-agent: sdk/1"), message)
+            self.assertIn("token=used", message)
+            self.assertNotIn("synthetic-secret", message + stdout)
+            # once per hour, for each container and path
+            self.assertEqual(levels(request), ["DEBUG"])
+            self.assertEqual(levels(request, cgroup=b"f" * 64), ["INFO", "DEBUG"])
+            self.assertEqual(levels(V2_REQUEST), ["INFO", "DEBUG"])
+            with mock.patch.object(imds_snoop.time, "monotonic", return_value=imds_snoop.time.monotonic() + 3601):
+                self.assertEqual(levels(request), ["INFO", "DEBUG"])
+            self.assertEqual(levels(V1_REQUEST), ["WARNING"])
 
     def test_token_states_are_bounded(self):
         with mock.patch.object(imds_snoop, "MAX_TOKEN_STATES", 2):

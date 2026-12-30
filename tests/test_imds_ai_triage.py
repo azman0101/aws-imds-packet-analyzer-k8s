@@ -130,10 +130,17 @@ class RetryTest(unittest.TestCase):
 CONTAINER = "0123456789ab"
 
 
-def event(path="/latest/meta-data/", context=" context: network=pod token=none container=" + CONTAINER, process="python3", pid=42):
+def event(path="/latest/meta-data/", network="pod", token="none", container=CONTAINER, process="python3", pid=42, context=None):
+    if context is None:
+        context = " context: network=%s token=%s container=%s" % (network, token, container)
     return ("[2026-12-30 11:44:05,640] [warning] imdsv1(!) (pid:%d:%s) called by -> (pid:7:bash) -> (pid:1:init)%s"
             " req details: get %s http/1.1, host: 169.254.169.254, authorization: bearer synthetic-secret,"
             " user-agent: boto3/1.9 (linux), accept: */*, " % (pid, process, context, path))
+
+
+def usage(request="get /latest/meta-data/", network="pod", token="used"):
+    return ("[2026-12-30 11:44:05,640] [info] imdsv2 (pid:42:agent) context: network=%s token=%s container=%s"
+            " usage: %s http/1.1, user-agent: sdk/1" % (network, token, CONTAINER, request))
 
 
 def pod(owner_kind, owner_name, labels=None, **status):
@@ -146,24 +153,27 @@ def pod(owner_kind, owner_name, labels=None, **status):
 
 class AggregateTest(unittest.TestCase):
     def finding(self, *args, containers=None, **kwargs):
-        findings = triage.aggregate([event(*args, **kwargs)], containers)
+        return self.only(triage.aggregate([event(*args, **kwargs)], containers))
+
+    def only(self, findings):
         self.assertEqual(len(findings), 1)
         return findings[0]
 
     def test_groups_calls_and_keeps_only_the_allowed_fields(self):
-        line = event("/latest/meta-data/iam/security-credentials/?token=synthetic-secret")
-        findings = triage.aggregate([
-            line, line.replace("pid:42", "pid:43"),
+        line = event("/latest/meta-data/iam/security-credentials/role?token=synthetic-secret")
+        finding = self.only(triage.aggregate([
+            line, line.replace("pid:42", "pid:43"), event("/latest/meta-data/"),
             line.split("] ", 1)[1],  # the copy printed on stdout
             line.replace("[warning] imdsv1(!)", "[debug] imdsv2"),
             "proc_name: python3",
-        ], {CONTAINER: ("shop/Deployment/api", "api:1")})
-        self.assertEqual(len(findings), 1)
-        self.assertIn("did not ask for a token", findings[0].pop("diagnosis"))
-        self.assertEqual(findings[0], {
-            "processes": ["python3", "bash", "init"], "method": "get", "user_agent": "boto3/1.9 (linux)",
-            "path": "/latest/meta-data/iam/security-credentials/", "calls": 2, "network": "pod", "token": "none",
-            "workload": "shop/Deployment/api", "image": "api:1"})
+        ], {CONTAINER: ("shop/Deployment/api", "api:1")}))
+        for field in ("diagnosis", "impact_reason"):
+            self.assertTrue(finding.pop(field))
+        self.assertEqual(finding, {
+            "imds": "v1", "processes": ["python3", "bash", "init"], "user_agent": "boto3/1.9 (linux)", "cloud": "",
+            "requests": ["get /latest/meta-data/iam/security-credentials/role (2)", "get /latest/meta-data/ (1)"],
+            "network": "pod", "token": "none", "workload": "shop/Deployment/api", "image": "api:1", "impact": "none",
+            "reads_node_role_credentials": True})
 
     def test_drops_command_lines(self):
         finding = self.finding(process="python3 argv:python3 --password=synthetic-secret")
@@ -171,21 +181,23 @@ class AggregateTest(unittest.TestCase):
         self.assertEqual(finding["processes"], ["python3", "bash", "init"])
 
     def test_missing_payload(self):
-        findings = triage.aggregate(["[2026-12-30 11:44:26,603] [error] {missing payload} imdsv1(!) (pid:1:curl) req details: "])
-        self.assertEqual((findings[0]["processes"], findings[0]["path"]), (["curl"], "unknown"))
+        finding = self.only(triage.aggregate([
+            "[2026-12-30 11:44:26,603] [error] {missing payload} imdsv1(!) (pid:1:curl) req details: "]))
+        self.assertEqual((finding["processes"], finding["requests"]), (["curl"], ["unknown unknown (1)"]))
 
     def test_logs_of_older_versions(self):
         finding = self.finding(context="")
         self.assertEqual((finding["network"], finding["token"], finding["workload"]), ("unknown", "not logged", "unknown"))
         self.assertIn("version of the analyzer", finding["diagnosis"])
+        self.assertEqual(finding["impact"], "to check")
 
     def test_workload(self):
         self.assertEqual(self.finding()["workload"], "unknown")
-        self.assertEqual(self.finding(context=" context: network=host token=none container=none")["workload"], "not in a container")
+        self.assertEqual(self.finding(network="host", container="none")["workload"], "not in a container")
 
-    def test_diagnosis(self):
+    def test_imdsv1_diagnosis(self):
         for network, token, expected in (
-            ("pod", "requested", "hop limit of the instance is 1"),
+            ("pod", "requested", "hop limit is already 1"),
             ("host", "requested", "hop limit is not the cause"),
             ("unknown", "requested", "supports IMDSv2"),
             ("pod", "used", "one of its libraries"),
@@ -193,16 +205,50 @@ class AggregateTest(unittest.TestCase):
             ("host", "unknown", "started before the analyzer"),
         ):
             with self.subTest(network=network, token=token):
-                context = " context: network=%s token=%s container=none" % (network, token)
-                self.assertIn(expected, self.finding(context=context)["diagnosis"])
-        self.assertIn("mesh proxy", self.finding(process="ztunnel-1")["diagnosis"])
+                self.assertIn(expected, self.finding(network=network, token=token)["diagnosis"])
+
+    def test_impact(self):
+        for line, expected in (
+            (usage(), "BREAKS"),
+            (usage(network="host"), "none"),
+            (usage("put /latest/api/token", token="requested"), "none"),
+            (usage(network="unknown"), "to check"),
+            (event(network="host"), "none"),
+            (event(token="requested"), "none"),
+            (event(token="unknown"), "to check"),
+            (event(process="ztunnel-1"), "to check"),
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(self.only(triage.aggregate([line]))["impact"], expected)
+
+    def test_imdsv2_caller(self):
+        finding = self.only(triage.aggregate([
+            usage("put /latest/api/token", token="requested"),
+            usage("get /latest/meta-data/network/interfaces/macs/0a:1b:2c:3d:4e:5f/subnet-id"),
+            usage("get /latest/meta-data/network/interfaces/macs/0a:1b:2c:3d:4e:60/subnet-id"),
+        ]))
+        self.assertEqual((finding["token"], finding["impact"]), ("used", "BREAKS"))
+        self.assertEqual(sorted(finding["requests"]), [
+            "get /latest/meta-data/network/interfaces/macs/*/subnet-id", "put /latest/api/token"])
+        self.assertFalse(finding["reads_node_role_credentials"])
+
+    def test_requests_are_limited(self):
+        finding = self.only(triage.aggregate(usage("get /latest/%d" % i) for i in range(20)))
+        self.assertEqual((len(finding["requests"]), finding["requests"][-1]), (16, "and 5 others"))
 
     def test_other_clouds(self):
         azure = self.finding("/metadata/instance/compute?api-version=2021-12-13&format=json")
-        self.assertIn("Azure", azure["diagnosis"])
-        self.assertFalse(triage.is_aws(azure))
-        self.assertFalse(triage.is_aws(self.finding("/computemetadata/v1/project/")))
-        self.assertTrue(triage.is_aws(self.finding()))
+        self.assertEqual((azure["cloud"], azure["impact"]), ("Azure", "none"))
+        self.assertEqual(self.finding("/computemetadata/v1/project/")["cloud"], "Google Cloud")
+        self.assertEqual(self.finding()["cloud"], "")
+
+    def test_report_starts_with_what_breaks(self):
+        findings = triage.aggregate([event(network="host"), usage()], {CONTAINER: ("shop/Deployment/api", "api:1")})
+        report = triage.format_findings(findings)
+        self.assertTrue(report.startswith("shop/Deployment/api: IMDSv2\n"))
+        self.assertIn("  BREAKS    shop/Deployment/api\n", report)
+        self.assertNotIn("IMDS_LOG_V2_USAGE", report)
+        self.assertIn("IMDS_LOG_V2_USAGE", triage.format_findings(triage.aggregate([event()])))
 
 
 class ContainersTest(unittest.TestCase):

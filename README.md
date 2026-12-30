@@ -59,7 +59,7 @@ kubectl logs -n default -l app=aws-imds-packet-analyzer --since=5m --tail=-1 | g
 kubectl delete -f k8s/
 ```
 
-The IMDSv1 request appears as `[WARNING] IMDSv1(!) (pid:...:curl) ...`, even if it was refused. The IMDSv2 one only appears with `IMDS_LOG_LEVEL=DEBUG`.
+The IMDSv1 request appears as `[WARNING] IMDSv1(!) (pid:...:curl) ...`, even if it was refused. The IMDSv2 one appears as `[INFO] IMDSv2 ...`, thanks to `IMDS_LOG_V2_USAGE=true`.
 
 Update the image
 
@@ -112,25 +112,48 @@ Bottlerocket
 - Kernel lockdown must be `none` or `integrity` (the default). `confidentiality` blocks BPF from reading kernel memory.
 - The VM test uses the kernels published in the Bottlerocket kernel kit, with lockdown in `integrity` mode. It does not run the whole OS: its SELinux policy lets privileged pods use BPF and load modules according to its source, but this has not been tested on a node.
 
+Set the hop limit to 1
+
+With a hop limit of 1, pods that have their own network cannot get an IMDSv2 token, and so cannot use the role of the node. Pods with `hostNetwork` are not affected. To find out what it would break:
+
+1. Deploy the analyzer with `IMDS_LOG_V2_USAGE=true`, as in `daemonset.yaml`. IMDSv2 calls are otherwise only logged at `DEBUG` level, and the pods that use IMDSv2 today are the ones that break.
+2. Leave it running, and restart the workloads: many of them only call IMDS when they start.
+3. Run the triage below. It lists the workloads as `BREAKS`, `to check` or `none`, and tells which ones read the credentials of the node role.
+4. Fix the workloads that break, set the hop limit to 1 on one node group first, then on the others. Require IMDSv2 too: the hop limit does not stop IMDSv1.
+
+System components, according to their default configuration:
+
+| Component | Network | With a hop limit of 1 |
+|---|---|---|
+| `aws-node` (VPC CNI), `efs-csi-node`, `aws-node-termination-handler` | `hostNetwork` | Not affected |
+| `ebs-csi-node` | pod | Falls back to the Kubernetes API, and can then overestimate the volumes that some instance types can attach. AWS recommends `node.hostNetwork=true`. |
+| AWS Load Balancer Controller | pod | Set `--aws-region` and `--aws-vpc-id` |
+| Karpenter | pod | Set `AWS_REGION`: it does not start without a region |
+
+Only the IPv4 address of IMDS, `169.254.169.254`, is monitored: not `fd00:ec2::254`, which is disabled by default.
+
 Context of the calls
 
 Each call is logged with `Context: network=... token=... container=...`:
 - `network`: `host` if the caller uses the network of the node, `pod` if it has its own.
-- `token`: whether the process had asked for an IMDSv2 token before. `none`, `requested` (but never used, so the request probably failed), `used`, or `unknown` if the process is older than the analyzer.
+- `token`: whether the process has asked for an IMDSv2 token. `none`, `requested` (but never used, so the request probably failed), `used`, or `unknown` if the process is older than the analyzer.
 - `container`: the start of the container ID. `none` for a process of the node, and on nodes that still use cgroup v1.
 
 This is what explains an IMDSv1 call:
 
 | `token` | `network` | Cause |
 |---|---|---|
-| `none` | any | The client does not try IMDSv2: upgrade or configure it. |
-| `requested` | `pod` | Probably a hop limit of 1 on the instance: raise it to 2, or use IRSA / EKS Pod Identity. Upgrading the client does not help. |
+| `none` | any | The client does not try IMDSv2: upgrade it, or stop using IMDS. |
+| `requested` | `pod` | Probably a hop limit that is already 1. Upgrading the client does not help. |
 | `requested` | `host` | Not the hop limit: look for a proxy or a firewall rule that blocks `PUT` requests. |
 | `used` | any | One of the libraries of the process still uses IMDSv1. |
 
+With `IMDS_LOG_V2_USAGE=true`, the IMDSv2 calls are logged at `INFO` level at most once per hour for each container and path, with the user agent but without the other headers.
+
 AI triage (optional)
-- `imds_ai_triage.py` groups the IMDSv1 calls of the last day, names the workloads that make them, and applies the rules above. It also recognizes the libraries that look for another cloud, such as Azure, at the same address: there is nothing to migrate. It then asks an LLM, through LiteLLM, for what these rules cannot tell. `ai-triage.yaml` runs it daily, in its own pod without privileges: the DaemonSet never has the API key.
-- Sent to the LLM: process names, the HTTP method, the path without its query string, the user agent, the context above except the container ID, the namespace and name of the workload, its image, the diagnosis and the number of calls. Workloads control some of these values: read the analysis as advice, and nothing acts on it.
+- `imds_ai_triage.py` groups the calls of the last day by workload, and applies the rules above. It also recognizes the libraries that look for another cloud, such as Azure, at the same address: there is nothing to migrate. It then asks an LLM, through LiteLLM, which component makes the calls, if it is legitimate, and what to change. `ai-triage.yaml` runs it daily, in its own pod without privileges: the DaemonSet never has the API key.
+- Sent to the LLM: process names, the HTTP methods, the paths without their query strings, the user agent, the context above except the container ID, the namespace and name of the workload, its image, the diagnosis and the number of calls. Workloads control some of these values: read the analysis as advice, and nothing acts on it.
+- The logs are read from the pods of the analyzer: run the triage before you deploy a new version, which replaces them.
 - To name the workloads, the job can list the pods of the whole cluster. Remove the `ClusterRole` and its binding from `ai-triage.yaml` to do without. The containers deleted before the job runs are reported as unknown.
 - Models are in order of preference. Failures are retried for 30 minutes (`LITELLM_MAX_WAIT_SECONDS`), 5 to 60 seconds apart. The second model is only used after 12 minutes (`LITELLM_FALLBACK_AFTER_SECONDS`), as the Spot instance of the first one takes about 8 minutes to come back, or at once if LiteLLM refuses the first model. A wrong key fails at once. The table of calls is printed in all cases.
 
