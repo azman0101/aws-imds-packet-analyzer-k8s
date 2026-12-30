@@ -1,4 +1,5 @@
 import http.server
+import io
 import json
 import os
 import socket
@@ -126,30 +127,138 @@ class RetryTest(unittest.TestCase):
         self.assertIsNone(triage.LiteLLM.from_env({}))
 
 
+CONTAINER = "0123456789ab"
+
+
+def event(path="/latest/meta-data/", context=" context: network=pod token=none container=" + CONTAINER, process="python3", pid=42):
+    return ("[2026-12-30 11:44:05,640] [warning] imdsv1(!) (pid:%d:%s) called by -> (pid:7:bash) -> (pid:1:init)%s"
+            " req details: get %s http/1.1, host: 169.254.169.254, authorization: bearer synthetic-secret,"
+            " user-agent: boto3/1.9 (linux), accept: */*, " % (pid, process, context, path))
+
+
+def pod(owner_kind, owner_name, labels=None, **status):
+    return {
+        "metadata": {"namespace": "shop", "name": "pod-x", "labels": labels or {},
+                     "ownerReferences": [{"kind": owner_kind, "name": owner_name, "controller": True}]},
+        "status": status,
+    }
+
+
 class AggregateTest(unittest.TestCase):
-    EVENT = ("[2026-12-30 11:44:05,640] [warning] imdsv1(!) (pid:%d:python3) called by -> (pid:7:bash) -> (pid:1:init)"
-             " req details: get /latest/meta-data/iam/security-credentials/?token=synthetic-secret http/1.1,"
-             " host: 169.254.169.254, authorization: bearer synthetic-secret, user-agent: boto3/1.9 (linux), accept: */*, ")
+    def finding(self, *args, containers=None, **kwargs):
+        findings = triage.aggregate([event(*args, **kwargs)], containers)
+        self.assertEqual(len(findings), 1)
+        return findings[0]
 
     def test_groups_calls_and_keeps_only_the_allowed_fields(self):
-        event = self.EVENT % 42
+        line = event("/latest/meta-data/iam/security-credentials/?token=synthetic-secret")
         findings = triage.aggregate([
-            event, self.EVENT % 43,
-            event.split("] ", 1)[1],  # the copy printed on stdout
-            event.replace("[warning] imdsv1(!)", "[debug] imdsv2"),
+            line, line.replace("pid:42", "pid:43"),
+            line.split("] ", 1)[1],  # the copy printed on stdout
+            line.replace("[warning] imdsv1(!)", "[debug] imdsv2"),
             "proc_name: python3",
-        ])
-        self.assertEqual(findings, [{
+        ], {CONTAINER: ("shop/Deployment/api", "api:1")})
+        self.assertEqual(len(findings), 1)
+        self.assertIn("did not ask for a token", findings[0].pop("diagnosis"))
+        self.assertEqual(findings[0], {
             "processes": ["python3", "bash", "init"], "method": "get", "user_agent": "boto3/1.9 (linux)",
-            "path": "/latest/meta-data/iam/security-credentials/", "calls": 2}])
+            "path": "/latest/meta-data/iam/security-credentials/", "calls": 2, "network": "pod", "token": "none",
+            "workload": "shop/Deployment/api", "image": "api:1"})
 
     def test_drops_command_lines(self):
-        event = (self.EVENT % 42).replace(":python3)", ":python3 argv:python3 --password=synthetic-secret)")
-        self.assertNotIn("synthetic-secret", json.dumps(triage.aggregate([event])))
+        finding = self.finding(process="python3 argv:python3 --password=synthetic-secret")
+        self.assertNotIn("synthetic-secret", json.dumps(finding))
+        self.assertEqual(finding["processes"], ["python3", "bash", "init"])
 
     def test_missing_payload(self):
         findings = triage.aggregate(["[2026-12-30 11:44:26,603] [error] {missing payload} imdsv1(!) (pid:1:curl) req details: "])
         self.assertEqual((findings[0]["processes"], findings[0]["path"]), (["curl"], "unknown"))
+
+    def test_logs_of_older_versions(self):
+        finding = self.finding(context="")
+        self.assertEqual((finding["network"], finding["token"], finding["workload"]), ("unknown", "not logged", "unknown"))
+        self.assertIn("version of the analyzer", finding["diagnosis"])
+
+    def test_workload(self):
+        self.assertEqual(self.finding()["workload"], "unknown")
+        self.assertEqual(self.finding(context=" context: network=host token=none container=none")["workload"], "not in a container")
+
+    def test_diagnosis(self):
+        for network, token, expected in (
+            ("pod", "requested", "hop limit of the instance is 1"),
+            ("host", "requested", "hop limit is not the cause"),
+            ("unknown", "requested", "supports IMDSv2"),
+            ("pod", "used", "one of its libraries"),
+            ("host", "none", "did not ask for a token"),
+            ("host", "unknown", "started before the analyzer"),
+        ):
+            with self.subTest(network=network, token=token):
+                context = " context: network=%s token=%s container=none" % (network, token)
+                self.assertIn(expected, self.finding(context=context)["diagnosis"])
+        self.assertIn("mesh proxy", self.finding(process="ztunnel-1")["diagnosis"])
+
+    def test_other_clouds(self):
+        azure = self.finding("/metadata/instance/compute?api-version=2021-12-13&format=json")
+        self.assertIn("Azure", azure["diagnosis"])
+        self.assertFalse(triage.is_aws(azure))
+        self.assertFalse(triage.is_aws(self.finding("/computemetadata/v1/project/")))
+        self.assertTrue(triage.is_aws(self.finding()))
+
+
+class ContainersTest(unittest.TestCase):
+    def test_workloads(self):
+        def status(prefix, **extra):
+            return [dict({"containerID": "containerd://" + prefix * 64, "image": "image-" + prefix}, **extra)]
+
+        restarted = {"lastState": {"terminated": {"containerID": "containerd://" + "d" * 64}}}
+        containers = triage.index_containers([
+            pod("ReplicaSet", "api-5d9c", {"pod-template-hash": "5d9c"}, containerStatuses=status("a", **restarted),
+                initContainerStatuses=status("b")),
+            pod("Job", "backup-29384756", containerStatuses=status("c")),
+            pod("DaemonSet", "agent", containerStatuses=status("e")),
+            {"metadata": {"namespace": "shop", "name": "alone"}, "status": {"containerStatuses": status("f")}},
+            {"metadata": {"namespace": "shop", "name": "pending"}, "status": {"containerStatuses": [{"image": "x"}]}},
+        ])
+        self.assertEqual(containers, {
+            "a" * 12: ("shop/Deployment/api", "image-a"), "d" * 12: ("shop/Deployment/api", "image-a"),
+            "b" * 12: ("shop/Deployment/api", "image-b"), "c" * 12: ("shop/CronJob/backup", "image-c"),
+            "e" * 12: ("shop/DaemonSet/agent", "image-e"), "f" * 12: ("shop/Pod/alone", "image-f"),
+        })
+
+
+class KubernetesTest(unittest.TestCase):
+    """The client of the API, without its constructor, which needs the files of a pod."""
+
+    def client(self, responses):
+        client = object.__new__(triage.Kubernetes)
+        client.namespace, client.requests = "monitoring", []
+
+        def get(path, **query):
+            client.requests.append((path, query))
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return io.BytesIO(response)
+
+        client.get = get
+        return client
+
+    def test_reads_every_page(self):
+        client = self.client([b'{"metadata": {"continue": "next"}, "items": [1]}', b'{"metadata": {}, "items": [2]}'])
+        self.assertEqual(list(client.pods("/pods")), [1, 2])
+        self.assertEqual(client.requests[1], ("/pods", {"limit": 200, "continue": "next"}))
+
+    def test_works_without_access_to_the_pods(self):
+        with mock.patch.object(triage, "log"):
+            self.assertEqual(self.client([OSError("403")]).containers(), {})
+
+    def test_logs(self):
+        pods = b'{"metadata": {}, "items": [{"metadata": {"name": "a"}}, {"metadata": {"name": "b"}}]}'
+        with mock.patch.object(triage, "log"):
+            client = self.client([pods, b"one\ntwo\n", OSError("timeout")])
+            self.assertEqual(list(client.logs(60)), ["one\n", "two\n"])
+            with self.assertRaises(SystemExit):
+                list(self.client([pods, OSError("x"), OSError("x")]).logs(60))
 
 
 if __name__ == "__main__":

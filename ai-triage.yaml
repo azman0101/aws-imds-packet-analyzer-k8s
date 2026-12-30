@@ -33,6 +33,30 @@ subjects:
   name: imds-ai-triage
   namespace: default
 ---
+# To name the workloads that make the calls. Optional: without this role and its binding, they are reported as unknown.
+# It gives access to the specification of every pod, including the values of environment variables written in it.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: imds-ai-triage
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: imds-ai-triage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: imds-ai-triage
+subjects:
+- kind: ServiceAccount
+  name: imds-ai-triage
+  namespace: default
+---
 apiVersion: batch/v1
 kind: CronJob
 metadata:
