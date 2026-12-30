@@ -112,9 +112,26 @@ Bottlerocket
 - Kernel lockdown must be `none` or `integrity` (the default). `confidentiality` blocks BPF from reading kernel memory.
 - The VM test uses the kernels published in the Bottlerocket kernel kit, with lockdown in `integrity` mode. It does not run the whole OS: its SELinux policy lets privileged pods use BPF and load modules according to its source, but this has not been tested on a node.
 
+Context of the calls
+
+Each call is logged with `Context: network=... token=... container=...`:
+- `network`: `host` if the caller uses the network of the node, `pod` if it has its own.
+- `token`: whether the process had asked for an IMDSv2 token before. `none`, `requested` (but never used, so the request probably failed), `used`, or `unknown` if the process is older than the analyzer.
+- `container`: the start of the container ID. `none` for a process of the node, and on nodes that still use cgroup v1.
+
+This is what explains an IMDSv1 call:
+
+| `token` | `network` | Cause |
+|---|---|---|
+| `none` | any | The client does not try IMDSv2: upgrade or configure it. |
+| `requested` | `pod` | Probably a hop limit of 1 on the instance: raise it to 2, or use IRSA / EKS Pod Identity. Upgrading the client does not help. |
+| `requested` | `host` | Not the hop limit: look for a proxy or a firewall rule that blocks `PUT` requests. |
+| `used` | any | One of the libraries of the process still uses IMDSv1. |
+
 AI triage (optional)
-- `imds_ai_triage.py` groups the IMDSv1 calls of the last day and asks an LLM, through LiteLLM, which component makes them and how to move it to IMDSv2. `ai-triage.yaml` runs it daily, in its own pod without privileges: the DaemonSet never has the API key.
-- Only process names, the HTTP method, the path without its query string, the user agent and the number of calls are sent. Workloads control these values: read the analysis as advice, and nothing acts on it.
+- `imds_ai_triage.py` groups the IMDSv1 calls of the last day, names the workloads that make them, and applies the rules above. It also recognizes the libraries that look for another cloud, such as Azure, at the same address: there is nothing to migrate. It then asks an LLM, through LiteLLM, for what these rules cannot tell. `ai-triage.yaml` runs it daily, in its own pod without privileges: the DaemonSet never has the API key.
+- Sent to the LLM: process names, the HTTP method, the path without its query string, the user agent, the context above except the container ID, the namespace and name of the workload, its image, the diagnosis and the number of calls. Workloads control some of these values: read the analysis as advice, and nothing acts on it.
+- To name the workloads, the job can list the pods of the whole cluster. Remove the `ClusterRole` and its binding from `ai-triage.yaml` to do without. The containers deleted before the job runs are reported as unknown.
 - Models are in order of preference. Failures are retried for 30 minutes (`LITELLM_MAX_WAIT_SECONDS`), 5 to 60 seconds apart. The second model is only used after 12 minutes (`LITELLM_FALLBACK_AFTER_SECONDS`), as the Spot instance of the first one takes about 8 minutes to come back, or at once if LiteLLM refuses the first model. A wrong key fails at once. The table of calls is printed in all cases.
 
 ```bash
@@ -123,7 +140,8 @@ export LITELLM_API_KEY=... # e.g. from the macOS keychain
 export LITELLM_BASE_URL=https://litellm.example.com
 
 # Try it from your computer
-kubectl logs -n default -l app=aws-imds-packet-analyzer --since=24h --tail=-1 | python3 imds_ai_triage.py -
+kubectl logs -n default -l app=aws-imds-packet-analyzer --since=24h --tail=-1 |
+  python3 imds_ai_triage.py - --pods <(kubectl get pods -A -o json)
 
 # Deploy it. The key is read from stdin, so that it does not appear in the process list.
 printf '%s\n' "LITELLM_MODEL=$LITELLM_MODEL" "LITELLM_API_KEY=$LITELLM_API_KEY" "LITELLM_BASE_URL=$LITELLM_BASE_URL" |
