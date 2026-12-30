@@ -43,6 +43,9 @@ spec:
         env:
         - name: IMDS_LOG_LEVEL
           value: "INFO"
+        # Also report who uses IMDSv2, once per hour and per path: these pods are the ones that a hop limit of 1 affects.
+        - name: IMDS_LOG_V2_USAGE
+          value: "true"
         volumeMounts:
         - name: sys
           mountPath: /sys

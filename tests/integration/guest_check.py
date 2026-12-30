@@ -91,7 +91,7 @@ def check():
     start_imds()
 
     log = open("/tmp/analyzer.log", "wb")
-    env = dict(os.environ, IMDS_LOG_LEVEL="DEBUG", PYTHONUNBUFFERED="1")
+    env = dict(os.environ, IMDS_LOG_LEVEL="DEBUG", IMDS_LOG_V2_USAGE="true", PYTHONUNBUFFERED="1")
     analyzer = subprocess.Popen(["python3", "imds_snoop.py"], stdout=log, stderr=log, env=env)
 
     def output():
@@ -145,6 +145,8 @@ def check():
         ):
             found = [line for line in lines if path in line]
             assert found and all(" context: %s req details: " % context in line for line in found), path + "wrong context"
+        assert any("[info] imdsv2 " in line and "network=pod" in line and " usage: put /pod-put " in line for line in lines), \
+            "the IMDSv2 usage is not reported"
         for i in range(BURST):
             # Only the lines of the logger, which have a date: each one is also printed. The clock may start in 1970.
             count = sum(bool(re.match(r"\[\d{4}-", line)) and "/burst-%d " % i in line for line in lines)

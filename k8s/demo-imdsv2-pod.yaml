@@ -1,4 +1,4 @@
-# Demo: one IMDSv2 request, which the analyzer only logs with IMDS_LOG_LEVEL=DEBUG.
+# Demo: one IMDSv2 request, which the analyzer reports as [INFO] with IMDS_LOG_V2_USAGE=true.
 # See "Try it" in README.md.
 apiVersion: v1
 kind: Pod

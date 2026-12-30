@@ -25,6 +25,13 @@ PERF_BUFFER_PAGES = 128
 # Command lines often carry credentials, and only the IMDS token is redacted: they are collected on explicit opt-in only.
 LOG_ARGV = os.getenv("IMDS_LOG_ARGV", "false").lower() == "true"
 
+# IMDSv2 calls are only logged at DEBUG level, each time and in full. With this option, one line at INFO level tells that a
+# container (or a process of the node) uses a path: enough to know who needs IMDS, without the volume nor the headers.
+LOG_V2_USAGE = os.getenv("IMDS_LOG_V2_USAGE", "false").lower() == "true"
+V2_USAGE_SECONDS = 3600
+MAX_V2_USAGES = 4096
+v2_usages = collections.OrderedDict()
+
 CONTAINER_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -204,6 +211,24 @@ def get_context(is_v2: bool, event, payload: str) -> str:
     )
 
 
+""" tell if an IMDSv2 usage was not logged in the last hour
+
+:param usage: what identifies the usage
+:type usage: tuple
+"""
+
+
+def is_new_v2_usage(usage) -> bool:
+    now = time.monotonic()
+    if usage in v2_usages and now - v2_usages[usage] < V2_USAGE_SECONDS:
+        return False
+    v2_usages[usage] = now
+    v2_usages.move_to_end(usage)
+    if len(v2_usages) > MAX_V2_USAGES:
+        v2_usages.popitem(last=False)
+    return True
+
+
 def print_imds_event(cpu, data, size):
     # let bcc generate the data structure from C declaration automatically given the eBPF event reference (int) -> essentially
     # generates the imds_http_data_t struct in the C code as a bcc.table object
@@ -231,7 +256,14 @@ def print_imds_event(cpu, data, size):
     payload = event.pkt[: event.pkt_size].decode(errors="replace")
     is_v2 = check_v2(payload)
     # generate information string to be logged
-    log_msg = gen_log_msg(is_v2, event) + get_context(is_v2, event, payload)
+    context = get_context(is_v2, event, payload)
+    log_msg = gen_log_msg(is_v2, event) + context
+    if is_v2 and LOG_V2_USAGE and logger:
+        lines = payload.splitlines()
+        request_line = lines[0].split("?")[0].removesuffix(" HTTP/1.1")
+        user_agent = next((line for line in lines if line.lower().startswith("user-agent:")), "")
+        if is_new_v2_usage((event.comm, context, request_line, user_agent)):
+            logger.info(recurseHideToken(log_msg + " Usage: " + request_line + " HTTP/1.1, " + user_agent))
     log_msg = log_msg + " Req details: " + ", ".join(payload.splitlines())
     log_msg = recurseHideToken(log_msg)
     # We only want to output IMDSv1 usage. Skip IMDSv2 events entirely.
