@@ -24,8 +24,9 @@ spec:
       containers:
       - name: analyzer
         # Replace ghcr.io/azman0101 with your registry (e.g. ghcr.io/org/image or registry.example.com/repo)
-        image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s:test"
-        imagePullPolicy: Always
+        # Pinned by digest: built from commit ebf11ace6f1aefc9ca898328cd6700996298ba9e. See "Update the image" in README.md.
+        image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s@sha256:a98b3e0048c9cee512845b866e41518abfde3ef1465c9eb1869bacd422949477"
+        imagePullPolicy: IfNotPresent
         securityContext:
           privileged: true
         env:
