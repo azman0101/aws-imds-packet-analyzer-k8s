@@ -15,6 +15,8 @@ import imds_snoop  # noqa: E402
 
 PREFIX = "IMDSv2 (pid:123:curl argv:curl) Req details: GET /latest/meta-data/ HTTP/1.1, "
 TOKEN = "X-aws-ec2-metadata-token: "
+V1_REQUEST = b"GET /latest/meta-data/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"
+V2_REQUEST = b"GET / HTTP/1.1\r\nX-aws-ec2-metadata-token: synthetic-secret\r\n\r\n"
 
 
 class RedactionTest(unittest.TestCase):
@@ -46,12 +48,16 @@ class RedactionTest(unittest.TestCase):
 
 class EventTest(unittest.TestCase):
     def run_event(self, pkt):
+        return self.capture_event(pkt)[0]
+
+    def capture_event(self, pkt):
+        """Return the log records and everything printed on stdout."""
         event = types.SimpleNamespace(
-            pid=[1, 0, 0, 0],
+            pid=[1, 2, 3, 4],
             comm=b"cu\xffrl",
-            parent_comm=b"",
-            gparent_comm=b"",
-            ggparent_comm=b"",
+            parent_comm=b"bash",
+            gparent_comm=b"sshd",
+            ggparent_comm=b"systemd",
             pkt=pkt,
             pkt_size=len(pkt),
             contains_payload=1,
@@ -61,10 +67,10 @@ class EventTest(unittest.TestCase):
         logger = logging.getLogger("test")
         with mock.patch.object(imds_snoop, "b", {"imds_events": table}, create=True), \
                 mock.patch.object(imds_snoop, "logger", logger), \
-                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()) as stdout, \
                 self.assertLogs(logger, "DEBUG") as logs:
             imds_snoop.print_imds_event(0, None, 0)
-        return logs.records
+        return logs.records, stdout.getvalue()
 
     def test_v1_with_invalid_utf8_is_reported(self):
         records = self.run_event(b"GET /latest/\xff HTTP/1.1\r\nHost: 169.254.169.254\r\n")
@@ -74,6 +80,25 @@ class EventTest(unittest.TestCase):
         records = self.run_event(b"GET / HTTP/1.1\r\nX-aws-ec2-metadata-token: secret\r\n")
         self.assertEqual([r.levelname for r in records], ["DEBUG"])
         self.assertNotIn("secret", records[0].getMessage())
+
+    def test_command_lines_are_not_collected_by_default(self):
+        cmdline = "curl\0-H\0Authorization: Bearer synthetic-secret\0--password=synthetic-secret\0"
+        for pkt in (V1_REQUEST, V2_REQUEST):
+            with self.subTest(pkt=pkt), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=cmdline)) as opened:
+                records, stdout = self.capture_event(pkt)
+                opened.assert_not_called()
+                output = stdout + "".join(r.getMessage() for r in records)
+                self.assertNotIn("synthetic-secret", output)
+                self.assertNotIn("argv", output)
+                for process in ("(pid:2:bash)", "(pid:3:sshd)", "(pid:4:systemd)"):
+                    self.assertIn(process, records[0].getMessage())
+
+    def test_command_lines_are_an_opt_in(self):
+        with mock.patch.object(imds_snoop, "LOG_ARGV", True), \
+                mock.patch("builtins.open", mock.mock_open(read_data="curl\0-v\0")):
+            records, _ = self.capture_event(V1_REQUEST)
+        self.assertIn("argv:curl -v", records[0].getMessage())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,9 @@ EC_METADATA_TOKEN_RE = re.compile(re.escape(EC_METADATA_TOKEN_) + r"\s*[^\s,]*")
 LOGGING_CONFIG_FILE = "logging.conf"
 LOG_IMDS_FOLDER = "/var/log/imds"
 
+# Command lines often carry credentials, and only the IMDS token is redacted: they are collected on explicit opt-in only.
+LOG_ARGV = os.getenv("IMDS_LOG_ARGV", "false").lower() == "true"
+
 # GLOBAL => set logger object as global because initializing the logger in the bpf callback function could
 # cause unnecessary overhead
 logger = None
@@ -63,7 +66,7 @@ def recurseHideToken(comms: str) -> str:
     return EC_METADATA_TOKEN_RE.sub("**token redacted**", comms.lower())
 
 
-""" get argv info per calling process
+""" get the name of a calling process, with its argv if IMDS_LOG_ARGV=true
 
 :param pid: process id of calling process
 :type pid: int
@@ -82,6 +85,9 @@ def get_proc_info(pid: int, proc_name: str, is_debug=False) -> str:
         print("[DEBUG] pid: " + str(pid))
     print("proc_name: " + proc_name, end="\n")
     print("========================================================================")
+
+    if not LOG_ARGV:
+        return ":" + proc_name
 
     try:
         cmdline = open("/proc/" + str(pid) + "/cmdline").read()
@@ -275,7 +281,7 @@ if __name__ == "__main__":
     # header
     print("Starting ImdsPacketAnalyzer...")
     print(
-        "Output format: Info Level:[INFO/ERROR...] IMDS version:[IMDSV1/2?] (pid:[pid]:[process name]:argv:[argv]) -> repeats 3 times for parent process"
+        "Output format: Info Level:[INFO/ERROR...] IMDS version:[IMDSV1/2?] (pid:[pid]:[process name]) -> repeats 3 times for parent process"
     )
 
     # filter and format output

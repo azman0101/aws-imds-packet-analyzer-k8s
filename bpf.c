@@ -56,39 +56,46 @@ int trace_sock_sendmsg(struct pt_regs *ctx)
         if (!data) // this should never happen, just making the verifier happy
           return 0;
 
-        // Local change: iter_iov_len is an inline function since kernel 6.17, iter_iov_addr is still a macro
-        #if defined(iter_iov) || defined (iter_iov_len) || defined(iter_iov_addr)
-        const struct iovec * iov = msghdr->msg_iter.__iov;
-        #else
-        const struct iovec * iov = msghdr->msg_iter.iov;
-        #endif
-        const void *iovbase;
-        if (*(char *)iov->iov_base == '\0'){
-          iovbase = iov;
-        }
-        else{
-          iovbase = iov->iov_base;
-        }
-        const size_t iovlen = iov->iov_len > MAX_PKT ? MAX_PKT : iov->iov_len;
-        
-        if (!iovlen) {
+        // Local change: locate the first user buffer from the iterator type, and never read past the data being sent.
+        // Anything that is not a plain user buffer (e.g. ITER_BVEC) is reported as an event without payload.
+        const void *base = 0;
+        u64 len = msghdr->msg_iter.count;
+
+        if (!len) {
           return 0;
         }
 
-        //The size parameter in the line of code below seems to be incorrectly set
-        //however if we were to intuitively use the size of the payload itself as the size parameter by using iovlen (size of the payload) 
-        //the interpreter will throw an invalid mem access error and the script will not run (most probably due to the method requiring a const value at compile time)
-        bpf_probe_read_str(data->pkt, sizeof(data->pkt), iovbase);
-        
-        //check if payload is empty or not -> check char buffer -> if char buffer starts with a termination vales \0 => null buffer
-        if(data->pkt[0] == '\0'){
-          data->contains_payload = 0;
+        #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
+        if (msghdr->msg_iter.iter_type == ITER_UBUF) {
+          base = msghdr->msg_iter.ubuf + msghdr->msg_iter.iov_offset;
         }
-        else{
-          data->contains_payload = 1;
+        #endif
+        if (msghdr->msg_iter.iter_type == ITER_IOVEC) {
+          // iter_iov_len is an inline function since kernel 6.17, iter_iov_addr is still a macro
+          #if defined(iter_iov) || defined (iter_iov_len) || defined(iter_iov_addr)
+          const struct iovec * iov = msghdr->msg_iter.__iov;
+          #else
+          const struct iovec * iov = msghdr->msg_iter.iov;
+          #endif
+          u64 offset = msghdr->msg_iter.iov_offset;
+          u64 iovlen = iov->iov_len - offset;
+          base = iov->iov_base + offset;
+          if (len > iovlen) {
+            len = iovlen;
+          }
         }
-        
-        data->pkt_size = iovlen;
+        if (len > MAX_PKT) {
+          len = MAX_PKT;
+        }
+
+        // The per-cpu buffer is reused: always overwrite the previous event's status.
+        data->pkt_size = 0;
+        data->contains_payload = 0;
+        // A failed read is still reported, without payload: dropping it would hide the call.
+        if (base && len && bpf_probe_read_user(data->pkt, len, base) == 0) {
+          data->pkt_size = len;
+          data->contains_payload = data->pkt[0] != '\0';
+        }
 
         struct task_struct *t = (struct task_struct *)bpf_get_current_task();
         data->pid[0] = t->tgid;
