@@ -14,6 +14,8 @@ spec:
       labels:
         app: aws-imds-packet-analyzer
     spec:
+      # Monitor every node, even full ones: the scheduler may evict other pods to make room.
+      priorityClassName: system-node-critical
       hostNetwork: true
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
