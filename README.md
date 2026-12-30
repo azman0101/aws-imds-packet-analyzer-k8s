@@ -104,7 +104,7 @@ EKS rollout constraints
 - In a cluster with mixed kernels, label the supported nodes and add a matching `nodeSelector` to `daemonset.yaml`.
 - The headers of the running kernel must be available on the node, see above.
 - The pods have the `system-node-critical` priority: on a full node, pods with a lower priority can be evicted to make room for them. If a `ResourceQuota` restricts this priority class in your cluster, it must allow it in the namespace of the DaemonSet.
-- A pod that stays `Pending` with `Too many pods` is on a node that has reached its maximum number of pods. The priority only helps if a pod with a lower priority can be evicted there. Otherwise raise that limit, for example with prefix delegation in the VPC CNI, or use larger instances.
+- Fargate nodes are excluded: they run neither DaemonSets nor privileged pods, so the IMDS calls of Fargate pods are not monitored.
 - Start with one node group. The image is pinned by digest, so nodes added later run the same version.
 
 Bottlerocket
