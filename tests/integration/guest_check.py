@@ -1,0 +1,135 @@
+"""Runs as init inside the test VM: check the real probe against a fake IMDS on loopback."""
+
+import ctypes
+import fcntl
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+
+IMDS = ("169.254.169.254", 80)
+SECRET = "synthetic-secret"
+HOST = b"Host: 169.254.169.254\r\n"
+END = b"\r\n"
+
+
+def mount(fstype, target):
+    os.makedirs(target, exist_ok=True)
+    if ctypes.CDLL(None, use_errno=True).mount(fstype.encode(), target.encode(), fstype.encode(), 0, None):
+        print("mount", target, os.strerror(ctypes.get_errno()))
+
+
+def set_address(name, address):
+    SIOCSIFADDR, SIOCGIFFLAGS, SIOCSIFFLAGS, IFF_UP = 0x8916, 0x8913, 0x8914, 1
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        ifreq = struct.pack("16sHH4s8x", name, socket.AF_INET, 0, socket.inet_aton(address))
+        fcntl.ioctl(s, SIOCSIFADDR, ifreq)
+        flags = struct.unpack("16sH14x", fcntl.ioctl(s, SIOCGIFFLAGS, struct.pack("16sH14x", name, 0)))[1]
+        fcntl.ioctl(s, SIOCSIFFLAGS, struct.pack("16sH14x", name, flags | IFF_UP))
+
+
+def serve(server):
+    connections = []  # kept open: closing early would reset the clients
+    while True:
+        connections.append(server.accept()[0])
+
+
+def request(send, *buffers):
+    with socket.create_connection(IMDS, timeout=30) as s:
+        send(s, buffers)
+    time.sleep(1)
+
+
+def send(s, buffers):
+    s.sendall(buffers[0])
+
+
+def sendmsg(s, buffers):
+    s.sendmsg(buffers)
+
+
+def sendfile(s, buffers):
+    with open("/tmp/request", "wb+") as f:
+        f.write(buffers[0])
+        f.flush()
+        os.sendfile(s.fileno(), f.fileno(), 0, len(buffers[0]))
+
+
+def check():
+    set_address(b"lo", "127.0.0.1")
+    set_address(b"lo:1", IMDS[0])
+    server = socket.create_server(IMDS)
+    threading.Thread(target=serve, args=(server,), daemon=True).start()
+
+    log = open("/tmp/analyzer.log", "wb")
+    env = dict(os.environ, IMDS_LOG_LEVEL="DEBUG", PYTHONUNBUFFERED="1")
+    analyzer = subprocess.Popen(["python3", "imds_snoop.py"], stdout=log, stderr=log, env=env)
+
+    def output():
+        with open("/tmp/analyzer.log", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    deadline = time.time() + 600  # BCC compilation is slow without KVM
+    while "Starting ImdsPacketAnalyzer" not in output():
+        if analyzer.poll() is not None or time.time() > deadline:
+            print(output()[-6000:])
+            raise AssertionError("the analyzer did not start")
+        time.sleep(1)
+
+    # The secrets in the command line of this process (see /init) must never be reported.
+    request(send, b"GET /v1-send HTTP/1.1\r\n" + HOST + END)
+    # Memory next to the request must not be read: only the first 28 bytes are sent.
+    request(send, memoryview(b"GET /v1-bounded HTTP/1.1\r\n\r\n" + SECRET.encode())[:28])
+    request(sendmsg, b"GET /v1-sendmsg HTTP/1.1\r\n" + HOST, b"Accept: */*\r\n\r\n")
+    request(send, b"GET /v1-long HTTP/1.1\r\nX-Pad: " + b"a" * 40000 + END + END)
+    request(send, b"PUT /v2-put HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n" + END)
+    request(send, b"GET /v2-send HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"\r\n" + END)
+    request(sendmsg, b"GET /v2-sendmsg HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"==\r\n", END)
+    # Not a user buffer: the payload cannot be read, but the call must still be reported.
+    before = output().count("MISSING PAYLOAD")
+    request(sendfile, b"GET /sendfile HTTP/1.1\r\n" + HOST + END)
+    time.sleep(3)
+
+    text = output().lower()
+    lines = text.splitlines()
+    try:
+        assert analyzer.poll() is None, "the analyzer stopped"
+        for path in ("/v1-send ", "/v1-bounded ", "/v1-sendmsg ", "/v1-long "):
+            found = [line for line in lines if path in line]
+            assert found, path + "not reported"
+            assert all("[warning]" in line and "imdsv1(!)" in line for line in found), path + "misclassified"
+        for path in ("/v2-put ", "/v2-send ", "/v2-sendmsg "):
+            found = [line for line in lines if path in line]
+            assert found, path + "not reported"
+            assert all("[debug]" in line and "imdsv2 " in line for line in found), path + "misclassified"
+        assert SECRET not in text, "a secret was reported"
+        assert "(pid:%d:" % os.getpid() in text, "the calling process is not reported"
+        print("sendfile reported without payload:", output().count("MISSING PAYLOAD") > before)
+    except AssertionError:
+        print("\n".join(line[:400] for line in lines[-60:]))
+        raise
+    print("\n".join(line[:200] for line in lines if "attach" in line or "lost" in line or "req details" in line))
+
+
+def main():
+    for fstype, target in (("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev"), ("tmpfs", "/tmp"),
+                           ("debugfs", "/sys/kernel/debug"), ("tracefs", "/sys/kernel/tracing")):
+        mount(fstype, target)
+    result = "FAIL"
+    try:
+        check()
+        result = "PASS"
+    except BaseException:
+        traceback.print_exc()
+    print("INTEGRATION %s kernel=%s arch=%s" % (result, os.uname().release, os.uname().machine))
+    sys.stdout.flush()
+    sys.stderr.flush()
+    time.sleep(1)
+    ctypes.CDLL(None).reboot(0x4321FEDC)  # power off
+
+
+main()

@@ -30,7 +30,7 @@ spec:
           privileged: true
         env:
         - name: IMDS_LOG_LEVEL
-          value: "DEBUG"
+          value: "INFO"
         volumeMounts:
         - name: sys
           mountPath: /sys
