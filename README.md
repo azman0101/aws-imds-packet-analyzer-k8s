@@ -4,7 +4,8 @@ aws-imds-packet-analyzer
 A tiny toolset to build and deploy the aws-imds-packet-analyzer as a privileged DaemonSet.
 
 Files
-- `daemonset.yaml` - Kubernetes DaemonSet + Namespace manifest (hostNetwork + privileged container).
+- `daemonset.yaml` - Kubernetes DaemonSet (hostNetwork + privileged container), with the image pinned by digest.
+- `k8s/` - Demo pods that make one IMDSv1 or IMDSv2 request, to check that the analyzer works, see below.
 - `Dockerfile` - Builds the image from Ubuntu's `python3-bpfcc` package and the files below.
 - `bpf.c` - eBPF program, copied from [aws/aws-imds-packet-analyzer](https://github.com/aws/aws-imds-packet-analyzer) at commit `18f15c9393f00515443702a912ed6dd9605c09e1`, with local changes to the payload read (marked in the file).
 - `imds_snoop.py` - User-space tracer, from the same upstream commit with local changes.
@@ -30,8 +31,47 @@ docker push ghcr.io/azman0101/aws-imds-packet-analyzer:latest
 Deploy to Kubernetes
 
 ```bash
+kubectl create namespace eric # if it does not exist
 kubectl apply -f daemonset.yaml
+kubectl rollout status -n eric daemonset/aws-imds-packet-analyzer
 ```
+
+If your image is private, create the pull secret that `daemonset.yaml` refers to, with a GitHub token that only has the `read:packages` scope. The token is read from the keyboard and stdin, so that it is neither in the shell history nor in a file:
+
+```bash
+GHCR_USER=your-github-username
+printf 'Token: '; read -rs GHCR_TOKEN; echo
+printf '{"auths":{"ghcr.io":{"username":"%s","password":"%s"}}}' "$GHCR_USER" "$GHCR_TOKEN" |
+  kubectl create secret generic ghcr-pull-secret -n eric \
+    --type=kubernetes.io/dockerconfigjson --from-file=.dockerconfigjson=/dev/stdin
+unset GHCR_TOKEN
+```
+
+Try it
+
+On EC2 nodes, once the DaemonSet runs:
+
+```bash
+kubectl apply -f k8s/
+kubectl logs -n eric imdsv1-demo-pod # the instance ID, or HTTP 401 if the instance requires IMDSv2
+kubectl logs -n eric imdsv2-demo-pod
+kubectl logs -n eric -l app=aws-imds-packet-analyzer --since=5m --tail=-1 | grep curl
+kubectl delete -f k8s/
+```
+
+The IMDSv1 request appears as `[WARNING] IMDSv1(!) (pid:...:curl) ...`, even if it was refused. The IMDSv2 one only appears with `IMDS_LOG_LEVEL=DEBUG`.
+
+Update the image
+
+Each push to `main` publishes a new image, but `daemonset.yaml` keeps the one it names until its digest is changed:
+
+```bash
+IMAGE=ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s
+docker buildx imagetools inspect "$IMAGE:<commit SHA on main>" --format '{{.Manifest.Digest}}'
+gh attestation verify "oci://$IMAGE@<digest>" --repo azman0101/aws-imds-packet-analyzer-k8s
+```
+
+Use this command to find the digest: the last one in the logs of the build is that of the signature, not of the image.
 
 Notes and caveats
 - The container requires privileged access and host mounts (`/proc`, `/sys`, `/lib/modules`, `/usr/src`) to inspect packets and kernel data.
@@ -63,7 +103,7 @@ EKS rollout constraints
 - Check the nodes before a rollout, `kubectl get nodes -L kubernetes.io/arch -o custom-columns=NAME:.metadata.name,KERNEL:.status.nodeInfo.kernelVersion,ARCH:.status.nodeInfo.architecture`, and again before each AMI upgrade: a new AMI can change the kernel.
 - In a cluster with mixed kernels, label the supported nodes and add a matching `nodeSelector` to `daemonset.yaml`.
 - The headers of the running kernel must be available on the node, see above.
-- The DaemonSet uses the mutable tag `test`. For a controlled rollout, use the image digest instead and start with one node group.
+- Start with one node group. The image is pinned by digest, so nodes added later run the same version.
 
 Bottlerocket
 - No change to `daemonset.yaml` is needed for the headers: Bottlerocket 6.1 ships them, and on 6.12 and 6.18 BCC loads the signed `kheaders` module of the node from the `/lib/modules` mount. This is why the image has `kmod` and `xz-utils`, and why the pod must be allowed to load modules.
@@ -92,7 +132,7 @@ kubectl logs -n eric -f job/imds-ai-triage-now
 ```
 
 Supply chain
-- The base image is pinned by digest and the GitHub Actions by commit SHA; Dependabot proposes the updates.
+- The base image, and the images of `daemonset.yaml` and `k8s/`, are pinned by digest and the GitHub Actions by commit SHA. Dependabot proposes the updates, except for the analyzer image itself, see "Update the image".
 - Pull requests only build the image. Only pushes to `main` publish it, with an SBOM and a signed provenance attestation:
 
 ```bash

@@ -1,44 +1,5 @@
-# Demo: run a container that performs an IMDSv2 metadata request
-# Contains a ConfigMap with a small script and a Pod that mounts and executes it.
-
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: imdsv2-demo-script
-  namespace: eric
-data:
-  imdsv2-demo.sh: |
-    #!/bin/sh
-    set -eu
-    echo "Running IMDSv2 demo script"
-
-    METADATA_TOKEN_URL="http://169.254.169.254/latest/api/token"
-    METADATA_URL="http://169.254.169.254/latest/meta-data/iam/security-credentials/"
-
-    echo "Requesting IMDSv2 token from: $METADATA_TOKEN_URL"
-    # Obtain IMDSv2 token
-    if command -v curl >/dev/null 2>&1; then
-      TOKEN=$(curl -sX PUT "${METADATA_TOKEN_URL}" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600" || true)
-    else
-      TOKEN=$(wget --method=PUT --header='X-aws-ec2-metadata-token-ttl-seconds: 21600' -qO- "$METADATA_TOKEN_URL" || true)
-    fi
-
-    if [ -z "$TOKEN" ]; then
-      echo "Failed to obtain IMDSv2 token."
-      exit 1
-    fi
-
-    echo "Got token: ${TOKEN}"
-    echo "Fetching metadata with token..."
-
-    if command -v curl >/dev/null 2>&1; then
-      curl -s --max-time 5 -H "X-aws-ec2-metadata-token: $TOKEN" "$METADATA_URL" || echo "Metadata request failed"
-    else
-      wget -qO- --header="X-aws-ec2-metadata-token: $TOKEN" --timeout=5 "$METADATA_URL" || echo "Metadata request failed"
-    fi
-
----
-
+# Demo: one IMDSv2 request, which the analyzer only logs with IMDS_LOG_LEVEL=DEBUG.
+# See "Try it" in README.md.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -47,26 +8,35 @@ metadata:
   labels:
     app: imdsv2-demo
 spec:
-  hostNetwork: true # allows direct access to 169.254.169.254 on the host network
+  # With the default hop limit of 1, the token does not reach a pod which has its own network.
+  hostNetwork: true
   restartPolicy: Never
+  activeDeadlineSeconds: 300
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
   containers:
-    - name: demo
-      image: curlimages/curl:8.2.1
-      imagePullPolicy: IfNotPresent
-      # ConfigMap mounts are read-only; run the script with a shell instead of trying to chmod it.
-      command: ["/bin/sh", "-c", "/bin/sh /scripts/imdsv2-demo.sh"]
-      volumeMounts:
-        - name: demo-script
-          mountPath: /scripts/imdsv2-demo.sh
-          subPath: imdsv2-demo.sh
-          readOnly: true
-  volumes:
-    - name: demo-script
-      configMap:
-        name: imdsv2-demo-script
-        defaultMode: 0555
-
-# Usage:
-# kubectl apply -f k8s/demo-imdsv2-pod.yaml
-# kubectl logs -f pod/imdsv2-demo-pod
-# NOTE: This requires the pod/node to be able to reach 169.254.169.254 and is intended for EC2-hosted nodes.
+  - name: demo
+    image: "curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c"
+    command:
+    - /bin/sh
+    - -euc
+    - |
+      # The token is a credential: never print it.
+      token="$(curl -sSf --max-time 5 -X PUT -H "X-aws-ec2-metadata-token-ttl-seconds: 60" http://169.254.169.254/latest/api/token)"
+      curl -sS --max-time 5 -w "\nHTTP %{http_code}\n" -H "X-aws-ec2-metadata-token: $token" http://169.254.169.254/latest/meta-data/instance-id
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: "10m"
+        memory: "16Mi"
+      limits:
+        memory: "64Mi"
