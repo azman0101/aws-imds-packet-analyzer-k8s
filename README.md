@@ -49,6 +49,8 @@ Supported kernels
 | Ubuntu 6.8, 6.11, 6.14, 6.17 | compile | not verified |
 | Ubuntu 7.0 | **does not compile** | not verified |
 
+Known limit: on kernel 6.1, a request sent with `sendfile` is not detected. On 6.12 and 6.18 it is reported as `{MISSING PAYLOAD}`, because its content cannot be read. This should be rare for IMDS calls, which HTTP clients send from memory.
+
 "VM test" boots the kernel with the image as root filesystem and checks that `bpf.c` compiles, that probes attach, and that IMDSv1/v2 calls to a fake IMDS are classified. "Compile" only compiles `bpf.c` against the kernel headers and loads it through the verifier of another kernel. To run the VM test (needs docker and QEMU):
 
 ```bash
