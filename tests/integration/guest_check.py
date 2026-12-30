@@ -15,6 +15,7 @@ import traceback
 IMDS = ("169.254.169.254", 80)
 SECRET = "synthetic-secret"
 BURST = 10
+CONTAINER = "0123456789abcdef" * 4
 HOST = b"Host: 169.254.169.254\r\n"
 END = b"\r\n"
 
@@ -61,11 +62,33 @@ def sendfile(s, buffers):
         os.sendfile(s.fileno(), f.fileno(), 0, len(buffers[0]))
 
 
-def check():
+def start_imds():
     set_address(b"lo", "127.0.0.1")
     set_address(b"lo:1", IMDS[0])
     server = socket.create_server(IMDS)
     threading.Thread(target=serve, args=(server,), daemon=True).start()
+
+
+def host():
+    request(send, b"GET /host-v1 HTTP/1.1\r\n" + HOST + END)
+
+
+def pod():
+    """A process in the cgroup of a container, with its own network, whose client falls back to IMDSv1."""
+    cgroup = "/sys/fs/cgroup/cri-containerd-%s.scope" % CONTAINER
+    os.mkdir(cgroup)
+    with open(cgroup + "/cgroup.procs", "w") as f:
+        f.write(str(os.getpid()))
+    CLONE_NEWNET = 0x40000000
+    if ctypes.CDLL(None, use_errno=True).unshare(CLONE_NEWNET):
+        raise OSError(ctypes.get_errno(), "unshare")
+    start_imds()
+    request(send, b"PUT /pod-put HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n" + END)
+    request(send, b"GET /pod-fallback HTTP/1.1\r\n" + HOST + END)
+
+
+def check():
+    start_imds()
 
     log = open("/tmp/analyzer.log", "wb")
     env = dict(os.environ, IMDS_LOG_LEVEL="DEBUG", PYTHONUNBUFFERED="1")
@@ -91,6 +114,8 @@ def check():
     request(send, b"PUT /v2-put HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n" + END)
     request(send, b"GET /v2-send HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"\r\n" + END)
     request(sendmsg, b"GET /v2-sendmsg HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"==\r\n", END)
+    for function in ("host", "pod"):
+        subprocess.run(["python3", __file__, function], check=True)
     # Close requests on one CPU: none may be lost, and each must be reported once.
     os.sched_setaffinity(0, {0})
     with socket.create_connection(IMDS, timeout=30) as s:
@@ -113,6 +138,13 @@ def check():
             found = [line for line in lines if path in line]
             assert found, path + "not reported"
             assert all("[debug]" in line and "imdsv2 " in line for line in found), path + "misclassified"
+        for path, context in (
+            ("/v1-send ", "network=host token=unknown container=none"),
+            ("/host-v1 ", "network=host token=none container=none"),
+            ("/pod-fallback ", "network=pod token=requested container=" + CONTAINER[:12]),
+        ):
+            found = [line for line in lines if path in line]
+            assert found and all(" context: %s req details: " % context in line for line in found), path + "wrong context"
         for i in range(BURST):
             # Only the lines of the logger, which have a date: each one is also printed. The clock may start in 1970.
             count = sum(bool(re.match(r"\[\d{4}-", line)) and "/burst-%d " % i in line for line in lines)
@@ -124,12 +156,12 @@ def check():
     except AssertionError:
         print("\n".join(line[:400] for line in lines[-60:]))
         raise
-    print("\n".join(line[:200] for line in lines if "attach" in line or "lost" in line or "req details" in line and "/burst-" not in line))
+    print("\n".join(line[:300] for line in lines if "attach" in line or "lost" in line or "req details" in line and "/burst-" not in line))
 
 
 def main():
     for fstype, target in (("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev"), ("tmpfs", "/tmp"), ("tmpfs", "/var/log"),
-                           ("debugfs", "/sys/kernel/debug"), ("tracefs", "/sys/kernel/tracing")):
+                           ("cgroup2", "/sys/fs/cgroup"), ("debugfs", "/sys/kernel/debug"), ("tracefs", "/sys/kernel/tracing")):
         mount(fstype, target)
     result = "FAIL"
     try:
@@ -144,4 +176,4 @@ def main():
     ctypes.CDLL(None).reboot(0x4321FEDC)  # power off
 
 
-main()
+{"host": host, "pod": pod}.get(sys.argv[1], main)()
