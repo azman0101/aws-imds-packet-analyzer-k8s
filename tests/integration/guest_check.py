@@ -137,7 +137,9 @@ def check():
         for path in ("/v2-put ", "/v2-send ", "/v2-sendmsg "):
             found = [line for line in lines if path in line]
             assert found, path + "not reported"
-            assert all("[debug]" in line and "imdsv2 " in line for line in found), path + "misclassified"
+            assert all("[debug] imdsv2 " in line or "[info] imdsv2 " in line for line in found), path + "misclassified"
+            assert sum("[debug]" in line for line in found) == 1, path + "not logged in full once"
+            assert sum(" usage: " in line for line in found) == 1, path + "usage not logged once"
         for path, context in (
             ("/v1-send ", "network=host token=unknown container=none"),
             ("/host-v1 ", "network=host token=none container=none"),
