@@ -16,6 +16,10 @@ EC_METADATA_TOKEN_RE = re.compile(re.escape(EC_METADATA_TOKEN_) + r"\s*[^\s,]*")
 LOGGING_CONFIG_FILE = "logging.conf"
 LOG_IMDS_FOLDER = "/var/log/imds"
 
+# Per CPU, a power of two. An event takes 8 pages, which is also the default size of the whole buffer: with it, the second
+# of two close requests was lost.
+PERF_BUFFER_PAGES = 128
+
 # Command lines often carry credentials, and only the IMDS token is redacted: they are collected on explicit opt-in only.
 LOG_ARGV = os.getenv("IMDS_LOG_ARGV", "false").lower() == "true"
 
@@ -251,32 +255,34 @@ if __name__ == "__main__":
     # defined function name() to be called when the kernel function is called.
     #
     # kernel update https://github.com/torvalds/linux/commit/81d03e2518945c4bc7b9a7b3f1935203954bf3ba cause the event to not fire, trying previous implementation now in `__sock_sendmsg`
+    # security_socket_sendmsg comes first: every send goes through it. The others are fallbacks. They call each other,
+    # so attaching more than one would report the same request several times.
     event_list = [
+        "security_socket_sendmsg",
         "__sock_sendmsg",
         "sock_sendmsg",
-        "security_socket_sendmsg",
         "sock_sendmsg_nosec",
     ]
-    logger.info(
-        "Try to attach multiple kernel functions to make sure the event can be triggered in most cases."
-    )
     attached = False
     for event in event_list:
         try:
             b.attach_kprobe(event=event, fn_name="trace_sock_sendmsg")
             attached = True
+            logger.info("Attached kprobe to {}.".format(event))
+            break
         except Exception:
             logger.info(
                 "Cannot attach kprobe to {}, it depends on your kernels.".format(event)
             )
-
     if not attached:
         # Without any probe nothing would ever be reported: fail instead of looking healthy.
         exit("No kprobe could be attached, IMDS calls cannot be traced on this kernel.")
 
     # This operates on a table as defined in BPF via BPF_PERF_OUTPUT() [Defined in C code as imds_events, line 32], and
     # associates the callback Python function to be called when data is available in the perf ring buffer.
-    b["imds_events"].open_perf_buffer(print_imds_event)
+    b["imds_events"].open_perf_buffer(
+        print_imds_event, page_cnt=PERF_BUFFER_PAGES
+    )
 
     # header
     print("Starting ImdsPacketAnalyzer...")

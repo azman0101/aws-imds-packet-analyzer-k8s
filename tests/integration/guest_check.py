@@ -13,6 +13,7 @@ import traceback
 
 IMDS = ("169.254.169.254", 80)
 SECRET = "synthetic-secret"
+BURST = 10
 HOST = b"Host: 169.254.169.254\r\n"
 END = b"\r\n"
 
@@ -89,6 +90,11 @@ def check():
     request(send, b"PUT /v2-put HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n" + END)
     request(send, b"GET /v2-send HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"\r\n" + END)
     request(sendmsg, b"GET /v2-sendmsg HTTP/1.1\r\nX-aws-ec2-metadata-token: " + SECRET.encode() + b"==\r\n", END)
+    # Close requests on one CPU: none may be lost, and each must be reported once.
+    os.sched_setaffinity(0, {0})
+    with socket.create_connection(IMDS, timeout=30) as s:
+        for i in range(BURST):
+            s.sendall(b"GET /burst-%d HTTP/1.1\r\n" % i + HOST + END)
     # Not a user buffer: the payload cannot be read, but the call must still be reported.
     before = output().count("MISSING PAYLOAD")
     request(sendfile, b"GET /sendfile HTTP/1.1\r\n" + HOST + END)
@@ -106,17 +112,21 @@ def check():
             found = [line for line in lines if path in line]
             assert found, path + "not reported"
             assert all("[debug]" in line and "imdsv2 " in line for line in found), path + "misclassified"
+        for i in range(BURST):
+            count = sum(line.startswith("[2") and "/burst-%d " % i in line for line in lines)
+            assert count == 1, "/burst-%d reported %d times" % (i, count)
+        assert "possibly lost" not in text, "events were lost"
         assert SECRET not in text, "a secret was reported"
         assert "(pid:%d:" % os.getpid() in text, "the calling process is not reported"
         print("sendfile reported without payload:", output().count("MISSING PAYLOAD") > before)
     except AssertionError:
         print("\n".join(line[:400] for line in lines[-60:]))
         raise
-    print("\n".join(line[:200] for line in lines if "attach" in line or "lost" in line or "req details" in line))
+    print("\n".join(line[:200] for line in lines if "attach" in line or "lost" in line or "req details" in line and "/burst-" not in line))
 
 
 def main():
-    for fstype, target in (("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev"), ("tmpfs", "/tmp"),
+    for fstype, target in (("proc", "/proc"), ("sysfs", "/sys"), ("devtmpfs", "/dev"), ("tmpfs", "/tmp"), ("tmpfs", "/var/log"),
                            ("debugfs", "/sys/kernel/debug"), ("tracefs", "/sys/kernel/tracing")):
         mount(fstype, target)
     result = "FAIL"

@@ -14,6 +14,13 @@ struct bpf_rb_root;
 struct bpf_rb_node;
 struct bpf_refcount;
 
+// Local change: part of the UAPI since kernel 6.18, but BCC compiles with its own, older, copy of linux/bpf.h
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 18, 0)
+struct bpf_task_work {
+  __u64 __opaque;
+} __attribute__((aligned(8)));
+#endif
+
 #include <net/sock.h>
 
 #pragma clang diagnostic pop
