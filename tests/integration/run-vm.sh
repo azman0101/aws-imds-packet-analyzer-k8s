@@ -5,7 +5,7 @@
 # usage: run-vm.sh IMAGE KERNEL
 #   KERNEL: an Amazon Linux 2023 package (kernel, kernel6.12, kernel6.18)
 #           or bottlerocket-6.1, bottlerocket-6.12, bottlerocket-6.18
-# Needs docker, python3 and qemu-system. Uses KVM when available, otherwise emulation (a few minutes).
+# Needs docker, curl, python3, qemu-system and, for arm64, qemu-efi-aarch64. Uses KVM when available, otherwise emulation (a few minutes).
 set -euo pipefail
 
 IMAGE="$1"
@@ -18,8 +18,17 @@ trap 'docker rm "$CID" >/dev/null; rm -rf "$WORK"' EXIT
 
 ARCH="$(docker image inspect --format '{{.Architecture}}' "$IMAGE")"
 case "$ARCH" in
-    amd64) RPM_ARCH=x86_64;  QEMU=(qemu-system-x86_64);                       CONSOLE=ttyS0 ;;
-    arm64) RPM_ARCH=aarch64; QEMU=(qemu-system-aarch64 -M virt,gic-version=3); CONSOLE=ttyAMA0 ;;
+    amd64)
+        RPM_ARCH=x86_64
+        QEMU=(qemu-system-x86_64)
+        CONSOLE=ttyS0
+        ;;
+    arm64)
+        RPM_ARCH=aarch64
+        # As on EC2, UEFI: it unpacks the kernel, and Bottlerocket only finds the disk through ACPI.
+        QEMU=(qemu-system-aarch64 -M "virt,gic-version=3" -bios /usr/share/qemu-efi-aarch64/QEMU_EFI.fd)
+        CONSOLE=ttyAMA0
+        ;;
     *) echo "unsupported architecture: $ARCH" >&2; exit 2 ;;
 esac
 
@@ -100,22 +109,6 @@ docker run --rm ${DOCKER_RUN_ARGS:-} -e KERNEL="$KERNEL" -e RPM_ARCH="$RPM_ARCH"
     fi
     rm -rf /work/rootfs.tar /work/rpms/*
     chmod a+rw /work/vmlinuz /work/rootfs'
-
-# QEMU does not recognize the self-extracting (zboot) arm64 images of Linux 6.1: unpack them.
-python3 - "$WORK/vmlinuz" <<'PY'
-import struct
-import sys
-import zlib
-
-with open(sys.argv[1], "rb+") as f:
-    data = f.read()
-    if data[4:8] == b"zimg":
-        offset, size = struct.unpack("<II", data[8:16])
-        kernel = zlib.decompressobj(wbits=31).decompress(data[offset:offset + size])
-        f.seek(0)
-        f.truncate()
-        f.write(kernel)
-PY
 
 if [ -w /dev/kvm ] && [ "$RPM_ARCH" = "$(uname -m)" ]; then
     QEMU+=(-accel kvm -cpu host)

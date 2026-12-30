@@ -48,7 +48,7 @@ jobs:
       - name: Install QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-system-arm qemu-efi-aarch64
           if [ -e /dev/kvm ]; then sudo chmod a+rw /dev/kvm; fi
 
       - name: Build image
