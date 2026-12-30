@@ -3,8 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from bcc import BPF
+import collections
 import os
 import re
+import time
 import logging
 from logging.handlers import RotatingFileHandler
 from logging.config import fileConfig
@@ -22,6 +24,24 @@ PERF_BUFFER_PAGES = 128
 
 # Command lines often carry credentials, and only the IMDS token is redacted: they are collected on explicit opt-in only.
 LOG_ARGV = os.getenv("IMDS_LOG_ARGV", "false").lower() == "true"
+
+CONTAINER_ID_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def get_host_netns():
+    # needs hostPID: process 1 is then the init of the node
+    try:
+        return os.stat("/proc/1/ns/net").st_ino
+    except OSError:
+        return None
+
+
+HOST_NETNS = get_host_netns()
+START_TIME = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+
+# (pid, start time) => "requested" or "used", for the latest processes that sent an IMDSv2 request
+MAX_TOKEN_STATES = 4096
+token_states = collections.OrderedDict()
 
 # GLOBAL => set logger object as global because initializing the logger in the bpf callback function could
 # cause unnecessary overhead
@@ -154,6 +174,36 @@ def gen_log_msg(is_v2: bool, event) -> str:
     return log_msg
 
 
+""" explain why a process made an IMDSv1 call, and where it runs
+
+network: "host" or "pod", only a pod with its own network is limited by the hop limit of the instance.
+token: what the process did before this call: "none", "requested" (it never used one: the request probably failed), "used", or
+"unknown" for a process older than the analyzer, whose first requests were not seen.
+container: start of the container ID, or "none" if the cgroup of the process does not have one.
+"""
+
+
+def get_context(is_v2: bool, event, payload: str) -> str:
+    process = (event.pid[0], event.start_time)
+    if is_v2:
+        if EC_METADATA_TOKEN_ in payload.lower() or token_states.get(process) == "used":
+            token_states[process] = "used"
+        else:
+            token_states[process] = "requested"
+        token_states.move_to_end(process)
+        if len(token_states) > MAX_TOKEN_STATES:
+            token_states.popitem(last=False)
+    token = token_states.get(process) or ("unknown" if event.start_time < START_TIME else "none")
+
+    network = "unknown"
+    if HOST_NETNS:
+        network = "host" if event.netns == HOST_NETNS else "pod"
+    container = CONTAINER_ID_RE.search(event.cgroup.decode(errors="replace"))
+    return " Context: network={} token={} container={}".format(
+        network, token, container[0][:12] if container else "none"
+    )
+
+
 def print_imds_event(cpu, data, size):
     # let bcc generate the data structure from C declaration automatically given the eBPF event reference (int) -> essentially
     # generates the imds_http_data_t struct in the C code as a bcc.table object
@@ -181,7 +231,7 @@ def print_imds_event(cpu, data, size):
     payload = event.pkt[: event.pkt_size].decode(errors="replace")
     is_v2 = check_v2(payload)
     # generate information string to be logged
-    log_msg = gen_log_msg(is_v2, event)
+    log_msg = gen_log_msg(is_v2, event) + get_context(is_v2, event, payload)
     log_msg = log_msg + " Req details: " + ", ".join(payload.splitlines())
     log_msg = recurseHideToken(log_msg)
     # We only want to output IMDSv1 usage. Skip IMDSv2 events entirely.

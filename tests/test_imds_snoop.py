@@ -50,7 +50,10 @@ class EventTest(unittest.TestCase):
     def run_event(self, pkt):
         return self.capture_event(pkt)[0]
 
-    def capture_event(self, pkt):
+    def setUp(self):
+        imds_snoop.token_states.clear()
+
+    def capture_event(self, pkt, **fields):
         """Return the log records and everything printed on stdout."""
         event = types.SimpleNamespace(
             pid=[1, 2, 3, 4],
@@ -61,7 +64,11 @@ class EventTest(unittest.TestCase):
             pkt=pkt,
             pkt_size=len(pkt),
             contains_payload=1,
+            netns=42,
+            start_time=imds_snoop.START_TIME + 1,
+            cgroup=b"cri-containerd-" + b"0123456789abcdef" * 4 + b".scope",
         )
+        event.__dict__.update(fields)
         table = mock.Mock()
         table.event.return_value = event
         logger = logging.getLogger("test")
@@ -80,6 +87,34 @@ class EventTest(unittest.TestCase):
         records = self.run_event(b"GET / HTTP/1.1\r\nX-aws-ec2-metadata-token: secret\r\n")
         self.assertEqual([r.levelname for r in records], ["DEBUG"])
         self.assertNotIn("secret", records[0].getMessage())
+
+    def context(self, pkt, **fields):
+        return self.capture_event(pkt, **fields)[0][0].getMessage().split(" context: ")[1].split(" req details: ")[0]
+
+    def test_context_network_and_container(self):
+        with mock.patch.object(imds_snoop, "HOST_NETNS", 42):
+            self.assertEqual(self.context(V1_REQUEST), "network=host token=none container=0123456789ab")
+            self.assertEqual(self.context(V1_REQUEST, netns=43, cgroup=b"sshd.service"), "network=pod token=none container=none")
+        with mock.patch.object(imds_snoop, "HOST_NETNS", None):
+            self.assertIn("network=unknown", self.context(V1_REQUEST))
+
+    def test_context_token(self):
+        put = b"PUT /latest/api/token HTTP/1.1\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n"
+        self.assertIn("token=none", self.context(V1_REQUEST))
+        self.assertIn("token=unknown", self.context(V1_REQUEST, start_time=imds_snoop.START_TIME - 1))
+        self.context(put)
+        self.assertIn("token=requested", self.context(V1_REQUEST))
+        # same PID, another process
+        self.assertIn("token=none", self.context(V1_REQUEST, start_time=imds_snoop.START_TIME + 2))
+        self.context(V2_REQUEST)
+        self.context(put)
+        self.assertIn("token=used", self.context(V1_REQUEST))
+
+    def test_token_states_are_bounded(self):
+        with mock.patch.object(imds_snoop, "MAX_TOKEN_STATES", 2):
+            for pid in range(5):
+                self.capture_event(V2_REQUEST, pid=[pid, 0, 0, 0])
+        self.assertEqual([pid for pid, _ in imds_snoop.token_states], [3, 4])
 
     def test_command_lines_are_not_collected_by_default(self):
         cmdline = "curl\0-H\0Authorization: Bearer synthetic-secret\0--password=synthetic-secret\0"

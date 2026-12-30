@@ -22,6 +22,7 @@ struct bpf_task_work {
 #endif
 
 #include <net/sock.h>
+#include <linux/cgroup.h>
 
 #pragma clang diagnostic pop
 
@@ -38,6 +39,10 @@ struct imds_http_data_t {
     u32 pkt_size;
     char pkt[MAX_PKT];
     u32 contains_payload;
+    // Local change: context of the call, see get_context() in imds_snoop.py
+    u32 netns;
+    u64 start_time;
+    char cgroup[128];
 };
 BPF_PERF_OUTPUT(imds_events);
 
@@ -106,6 +111,11 @@ int trace_sock_sendmsg(struct pt_regs *ctx)
 
         struct task_struct *t = (struct task_struct *)bpf_get_current_task();
         data->pid[0] = t->tgid;
+        // Local change: the network namespace of the socket, and the identity of the process and of its container
+        data->netns = sk->__sk_common.skc_net.net->ns.inum;
+        data->start_time = t->group_leader->start_time;
+        data->cgroup[0] = '\0';
+        bpf_probe_read_kernel_str(data->cgroup, sizeof(data->cgroup), t->cgroups->dfl_cgrp->kn->name);
         bpf_probe_read(data->comm, TASK_COMM_LEN, t->comm);
         // loops not supported in bpf
         if (t->real_parent) {
