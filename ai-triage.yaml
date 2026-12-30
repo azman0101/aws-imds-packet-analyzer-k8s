@@ -90,7 +90,7 @@ spec:
           containers:
           - name: triage
             # Pinned by digest, the same image as in daemonset.yaml. See "Update the image" in README.md.
-            image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s@sha256:3dc1f0348b18bfa2a1a34cc4a2412b8ee93366b02ed64e7fe8789c60727142ec"
+            image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s@sha256:c0b143dd116003e3cac9ef4b555ddde03c6f84d27941f2e5e8abab7d7a9a27c0"
             command: ["python3", "/opt/imds-analyzer/imds_ai_triage.py"]
             envFrom:
             - secretRef:
