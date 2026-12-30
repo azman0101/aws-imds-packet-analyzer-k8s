@@ -4,11 +4,14 @@
 
 from bcc import BPF
 import os
+import re
 import logging
 from logging.handlers import RotatingFileHandler
 from logging.config import fileConfig
 
 EC_METADATA_TOKEN_ = "x-aws-ec2-metadata-token:"
+# The value is matched up to the next separator, whatever it looks like: any local process chooses what it sends.
+EC_METADATA_TOKEN_RE = re.compile(re.escape(EC_METADATA_TOKEN_) + r"\s*[^\s,]*")
 
 LOGGING_CONFIG_FILE = "logging.conf"
 LOG_IMDS_FOLDER = "/var/log/imds"
@@ -47,7 +50,7 @@ def check_v2(payload: str, is_debug=False) -> bool:
     return is_v2
 
 
-"""Remove the token from the message
+"""Remove every token from the message (the message is lowercased)
 
 :param comms: message that need to be redacted.
 :type: str
@@ -56,24 +59,8 @@ def check_v2(payload: str, is_debug=False) -> bool:
 """
 
 
-def hideToken(comms: str) -> str:
-    startToken = comms.find(EC_METADATA_TOKEN_)
-    endToken = comms.find("==", startToken) + len("==")
-
-    if (startToken >= len(EC_METADATA_TOKEN_)) and (endToken > startToken):
-        newTxt = comms[:startToken] + "**token redacted**" + comms[endToken:]
-    else:
-        newTxt = comms
-
-    return newTxt
-
-
 def recurseHideToken(comms: str) -> str:
-    newTxt = comms.lower()
-    while newTxt.find(EC_METADATA_TOKEN_) >= 0:
-        newTxt = hideToken(newTxt)
-
-    return newTxt
+    return EC_METADATA_TOKEN_RE.sub("**token redacted**", comms.lower())
 
 
 """ get argv info per calling process
@@ -125,7 +112,7 @@ def gen_log_msg(is_v2: bool, event) -> str:
     log_msg += (
         entry_init
         + str(event.pid[0])
-        + get_proc_info(event.pid[0], event.comm.decode())
+        + get_proc_info(event.pid[0], event.comm.decode(errors="replace"))
         + ")"
     )
 
@@ -134,7 +121,7 @@ def gen_log_msg(is_v2: bool, event) -> str:
             " called by -> "
             + entry_init
             + str(event.pid[1])
-            + get_proc_info(event.pid[1], event.parent_comm.decode())
+            + get_proc_info(event.pid[1], event.parent_comm.decode(errors="replace"))
             + ")"
         )
         if event.gparent_comm and event.pid[2]:
@@ -142,7 +129,7 @@ def gen_log_msg(is_v2: bool, event) -> str:
                 " -> "
                 + entry_init
                 + str(event.pid[2])
-                + get_proc_info(event.pid[2], event.gparent_comm.decode())
+                + get_proc_info(event.pid[2], event.gparent_comm.decode(errors="replace"))
                 + ")"
             )
             if event.ggparent_comm and event.pid[3]:
@@ -150,7 +137,7 @@ def gen_log_msg(is_v2: bool, event) -> str:
                     " -> "
                     + entry_init
                     + str(event.pid[3])
-                    + get_proc_info(event.pid[3], event.ggparent_comm.decode())
+                    + get_proc_info(event.pid[3], event.ggparent_comm.decode(errors="replace"))
                     + ")"
                 )
 
@@ -180,11 +167,11 @@ def print_imds_event(cpu, data, size):
   :type contains_payload: int (u32)
   """
     # pass whatever data bcc has captured as the event payload to test IMDSv1/2?
-    is_v2 = check_v2(event.pkt[: event.pkt_size].decode())
+    # the payload is arbitrary bytes: a strict decode would raise and lose the event
+    payload = event.pkt[: event.pkt_size].decode(errors="replace")
+    is_v2 = check_v2(payload)
     # generate information string to be logged
     log_msg = gen_log_msg(is_v2, event)
-    pkt_size = event.pkt_size
-    payload = event.pkt[:pkt_size].decode()
     log_msg = log_msg + " Req details: " + ", ".join(payload.splitlines())
     log_msg = recurseHideToken(log_msg)
     # We only want to output IMDSv1 usage. Skip IMDSv2 events entirely.
@@ -225,6 +212,10 @@ if __name__ == "__main__":
         os.chmod(LOG_IMDS_FOLDER, 0o600)  # only user RW needed.
 
     # initialize logger
+    # Default level, can be overridden by IMDS_LOG_LEVEL env var
+    env_level = os.getenv("IMDS_LOG_LEVEL", "INFO").upper()
+    level = getattr(logging, env_level, logging.INFO)
+    c_format = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")
     if os.path.exists(LOGGING_CONFIG_FILE):
         print("Using config file as one was provided.")
         fileConfig(LOGGING_CONFIG_FILE)
@@ -235,11 +226,7 @@ if __name__ == "__main__":
         c_handler = RotatingFileHandler(
             "/var/log/imds/imds-trace.log", "a", 1048576, 5, "UTF-8"
         )
-        # Default level, can be overridden by IMDS_LOG_LEVEL env var
-        env_level = os.getenv("IMDS_LOG_LEVEL", "INFO").upper()
-        level = getattr(logging, env_level, logging.INFO)
         logger.setLevel(level)
-        c_format = logging.Formatter("[%(asctime)s] [%(levelname)s] %(message)s")
         c_handler.setFormatter(c_format)
         # ensure handler level matches the configured global level
         c_handler.setLevel(level)
@@ -267,13 +254,19 @@ if __name__ == "__main__":
     logger.info(
         "Try to attach multiple kernel functions to make sure the event can be triggered in most cases."
     )
+    attached = False
     for event in event_list:
         try:
             b.attach_kprobe(event=event, fn_name="trace_sock_sendmsg")
+            attached = True
         except Exception:
             logger.info(
                 "Cannot attach kprobe to {}, it depends on your kernels.".format(event)
             )
+
+    if not attached:
+        # Without any probe nothing would ever be reported: fail instead of looking healthy.
+        exit("No kprobe could be attached, IMDS calls cannot be traced on this kernel.")
 
     # This operates on a table as defined in BPF via BPF_PERF_OUTPUT() [Defined in C code as imds_events, line 32], and
     # associates the callback Python function to be called when data is available in the perf ring buffer.
