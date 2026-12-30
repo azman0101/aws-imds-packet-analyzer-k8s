@@ -15,7 +15,7 @@ RUN apt-get update && \
 WORKDIR /opt/imds-analyzer
 
 # bpf.c is vendored from aws/aws-imds-packet-analyzer, see README.md.
-COPY bpf.c imds_snoop.py LICENSE NOTICE ./
+COPY bpf.c imds_snoop.py imds_ai_triage.py LICENSE NOTICE ./
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1

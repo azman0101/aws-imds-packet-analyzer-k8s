@@ -1,0 +1,94 @@
+# Optional: daily summary of the IMDSv1 calls, with an analysis by an LLM. See "AI triage" in README.md.
+# Needs the secret "imds-ai-litellm" and the DaemonSet of daemonset.yaml in the same namespace.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: imds-ai-triage
+  namespace: eric
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: imds-ai-triage
+  namespace: eric
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["list"]
+- apiGroups: [""]
+  resources: ["pods/log"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: imds-ai-triage
+  namespace: eric
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: imds-ai-triage
+subjects:
+- kind: ServiceAccount
+  name: imds-ai-triage
+  namespace: eric
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: imds-ai-triage
+  namespace: eric
+  labels:
+    app: imds-ai-triage
+spec:
+  schedule: "17 5 * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      # The script does the retries. Must be longer than LITELLM_MAX_WAIT_SECONDS.
+      activeDeadlineSeconds: 3600
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: imds-ai-triage
+        spec:
+          serviceAccountName: imds-ai-triage
+          restartPolicy: Never
+          imagePullSecrets:
+          - name: ghcr-pull-secret
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+          - name: triage
+            image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s:test"
+            command: ["python3", "/opt/imds-analyzer/imds_ai_triage.py"]
+            envFrom:
+            - secretRef:
+                name: imds-ai-litellm
+            env:
+            - name: IMDS_TRIAGE_SINCE_SECONDS
+              value: "86400"
+            # Total time during which failures are retried.
+            - name: LITELLM_MAX_WAIT_SECONDS
+              value: "1800"
+            # The Spot instance of vLLM takes about 8 minutes to come back: wait longer than that for the first model.
+            - name: LITELLM_FALLBACK_AFTER_SECONDS
+              value: "720"
+            - name: LITELLM_TIMEOUT_SECONDS
+              value: "300"
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop: ["ALL"]
+            resources:
+              requests:
+                cpu: "10m"
+                memory: "64Mi"
+              limits:
+                memory: "256Mi"
