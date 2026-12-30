@@ -8,6 +8,7 @@ Files
 - `Dockerfile` - Builds the image from Ubuntu's `python3-bpfcc` package and the files below.
 - `bpf.c` - eBPF program, copied from [aws/aws-imds-packet-analyzer](https://github.com/aws/aws-imds-packet-analyzer) at commit `18f15c9393f00515443702a912ed6dd9605c09e1`, with local changes to the payload read (marked in the file).
 - `imds_snoop.py` - User-space tracer, from the same upstream commit with local changes.
+- `imds_ai_triage.py`, `ai-triage.yaml` - Optional analysis of the findings by an LLM, see below.
 - `tests/` - Unit tests, run with `python3 -m unittest discover -s tests`, and a test in a VM, see below.
 - `build.sh` - Small helper to build the image locally.
 
@@ -43,9 +44,8 @@ Supported kernels
 
 | Kernel | x86_64 | arm64 (Graviton) |
 |---|---|---|
-| Amazon Linux 2023, 6.1 | VM test | not verified yet |
-| Amazon Linux 2023, 6.12 | VM test | not verified yet |
-| Amazon Linux 2023, 6.18 | **does not compile** | not verified |
+| Amazon Linux 2023: 6.1, 6.12, 6.18 | VM test | VM test |
+| Bottlerocket: 6.1, 6.12, 6.18 | VM test | VM test |
 | Ubuntu 6.8, 6.11, 6.14, 6.17 | compile | not verified |
 | Ubuntu 7.0 | **does not compile** | not verified |
 
@@ -57,11 +57,37 @@ tests/integration/run-vm.sh imds:local kernel6.12
 ```
 
 EKS rollout constraints
-- **Do not deploy on Amazon Linux 2023 nodes running kernel 6.18.** `bpf.c` does not compile there with BCC 0.35 and the pods crash-loop. BCC 0.37 does not help as is: `bpf.c` does not compile with it either.
+- Only deploy on the kernels verified above. On a kernel whose headers BCC 0.35 does not support, such as 7.0, the pods crash-loop.
 - Check the nodes before a rollout, `kubectl get nodes -L kubernetes.io/arch -o custom-columns=NAME:.metadata.name,KERNEL:.status.nodeInfo.kernelVersion,ARCH:.status.nodeInfo.architecture`, and again before each AMI upgrade: a new AMI can change the kernel.
 - In a cluster with mixed kernels, label the supported nodes and add a matching `nodeSelector` to `daemonset.yaml`.
 - The headers of the running kernel must be available on the node, see above.
 - The DaemonSet uses the mutable tag `test`. For a controlled rollout, use the image digest instead and start with one node group.
+
+Bottlerocket
+- No change to `daemonset.yaml` is needed for the headers: Bottlerocket 6.1 ships them, and on 6.12 and 6.18 BCC loads the signed `kheaders` module of the node from the `/lib/modules` mount. This is why the image has `kmod` and `xz-utils`, and why the pod must be allowed to load modules.
+- Kernel lockdown must be `none` or `integrity` (the default). `confidentiality` blocks BPF from reading kernel memory.
+- The VM test uses the kernels published in the Bottlerocket kernel kit, with lockdown in `integrity` mode. It does not run the whole OS: its SELinux policy lets privileged pods use BPF and load modules according to its source, but this has not been tested on a node.
+
+AI triage (optional)
+- `imds_ai_triage.py` groups the IMDSv1 calls of the last day and asks an LLM, through LiteLLM, which component makes them and how to move it to IMDSv2. `ai-triage.yaml` runs it daily, in its own pod without privileges: the DaemonSet never has the API key.
+- Only process names, the HTTP method, the path without its query string, the user agent and the number of calls are sent. Workloads control these values: read the analysis as advice, and nothing acts on it.
+- Models are in order of preference. Failures are retried for 30 minutes (`LITELLM_MAX_WAIT_SECONDS`), 5 to 60 seconds apart. The second model is only used after 12 minutes (`LITELLM_FALLBACK_AFTER_SECONDS`), as the Spot instance of the first one takes about 8 minutes to come back, or at once if LiteLLM refuses the first model. A wrong key fails at once. The table of calls is printed in all cases.
+
+```bash
+export LITELLM_MODEL=performant-model,basic-model
+export LITELLM_API_KEY=... # e.g. from the macOS keychain
+export LITELLM_BASE_URL=https://litellm.example.com
+
+# Try it from your computer
+kubectl logs -n eric -l app=aws-imds-packet-analyzer --since=24h --tail=-1 | python3 imds_ai_triage.py -
+
+# Deploy it. The key is read from stdin, so that it does not appear in the process list.
+printf '%s\n' "LITELLM_MODEL=$LITELLM_MODEL" "LITELLM_API_KEY=$LITELLM_API_KEY" "LITELLM_BASE_URL=$LITELLM_BASE_URL" |
+  kubectl create secret generic imds-ai-litellm -n eric --from-env-file=/dev/stdin
+kubectl apply -f ai-triage.yaml
+kubectl create job -n eric --from=cronjob/imds-ai-triage imds-ai-triage-now
+kubectl logs -n eric -f job/imds-ai-triage-now
+```
 
 Supply chain
 - The base image is pinned by digest and the GitHub Actions by commit SHA; Dependabot proposes the updates.
