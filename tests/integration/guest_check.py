@@ -3,6 +3,7 @@
 import ctypes
 import fcntl
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -113,7 +114,8 @@ def check():
             assert found, path + "not reported"
             assert all("[debug]" in line and "imdsv2 " in line for line in found), path + "misclassified"
         for i in range(BURST):
-            count = sum(line.startswith("[2") and "/burst-%d " % i in line for line in lines)
+            # Only the lines of the logger, which have a date: each one is also printed. The clock may start in 1970.
+            count = sum(bool(re.match(r"\[\d{4}-", line)) and "/burst-%d " % i in line for line in lines)
             assert count == 1, "/burst-%d reported %d times" % (i, count)
         assert "possibly lost" not in text, "events were lost"
         assert SECRET not in text, "a secret was reported"
