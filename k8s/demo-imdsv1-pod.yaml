@@ -1,29 +1,5 @@
-# Demo: run a container that performs an IMDSv1 metadata request
-# Contains a ConfigMap with a small script and a Pod that mounts and executes it.
-
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: imdsv1-demo-script
-  namespace: eric
-data:
-  imdsv1-demo.sh: |
-    #!/bin/sh
-    set -eu
-    echo "Running IMDSv1 demo script"
-
-    METADATA_URL="http://169.254.169.254/latest/meta-data/iam/security-credentials/"
-
-    echo "Attempting IMDSv1 request to: $METADATA_URL"
-    # IMDSv1: simple GET without token
-    if command -v curl >/dev/null 2>&1; then
-      curl -s --max-time 5 "$METADATA_URL" || echo "Request failed or no metadata available"
-    else
-      wget -qO- --timeout=5 "$METADATA_URL" || echo "Request failed or no metadata available"
-    fi
-
----
-
+# Demo: one IMDSv1 request, which the analyzer must report as a [WARNING].
+# See "Try it" in README.md.
 apiVersion: v1
 kind: Pod
 metadata:
@@ -32,28 +8,34 @@ metadata:
   labels:
     app: imdsv1-demo
 spec:
-  hostNetwork: true # allows direct access to 169.254.169.254 on the host network
+  # Pods often have no access to IMDS from their own network.
+  hostNetwork: true
   restartPolicy: Never
+  activeDeadlineSeconds: 300
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
   containers:
-    - name: demo
-      image: curlimages/curl:8.2.1
-      imagePullPolicy: IfNotPresent
-      # ConfigMap mounts are read-only; run the script with a shell instead of trying to chmod it.
-      command: ["/bin/sh", "-c", "/bin/sh /scripts/imdsv1-demo.sh"]
-      volumeMounts:
-        - name: demo-script
-          mountPath: /scripts/imdsv1-demo.sh
-          subPath: imdsv1-demo.sh
-          readOnly: true
-  volumes:
-    - name: demo-script
-      configMap:
-        name: imdsv1-demo-script
-        defaultMode: 0555
-
-# Usage:
-# kubectl apply -f k8s/demo-imdsv1-pod.yaml
-# kubectl logs -f pod/imdsv1-demo-pod
-# This will attempt an IMDSv1 request against the instance metadata address (169.254.169.254).
-# NOTE: Running this in a local cluster (Kind, Docker Desktop) will only succeed if the metadata endpoint
-# is reachable from the node; on EKS or EC2-hosted Kubernetes nodes it should reach the instance metadata.
+  - name: demo
+    image: "curlimages/curl:8.24.0@sha256:7e4453d5b75226300a567e6b7b865d8c0da503d1550bbf5cd57849d69c8d9d4c"
+    command:
+    - /bin/sh
+    - -euc
+    - |
+      # No token: this is IMDSv1. The answer is 401 when the instance requires IMDSv2, and the call is still reported.
+      curl -sS --max-time 5 -w "\nHTTP %{http_code}\n" http://169.254.169.254/latest/meta-data/instance-id
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities:
+        drop: ["ALL"]
+    resources:
+      requests:
+        cpu: "10m"
+        memory: "16Mi"
+      limits:
+        memory: "64Mi"
