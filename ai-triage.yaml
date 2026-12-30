@@ -65,7 +65,8 @@ spec:
               type: RuntimeDefault
           containers:
           - name: triage
-            image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s:test"
+            # Pinned by digest, the same image as in daemonset.yaml. See "Update the image" in README.md.
+            image: "ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s@sha256:a98b3e0048c9cee512845b866e41518abfde3ef1465c9eb1869bacd422949477"
             command: ["python3", "/opt/imds-analyzer/imds_ai_triage.py"]
             envFrom:
             - secretRef:

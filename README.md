@@ -63,7 +63,7 @@ The IMDSv1 request appears as `[WARNING] IMDSv1(!) (pid:...:curl) ...`, even if 
 
 Update the image
 
-Each push to `main` publishes a new image, but `daemonset.yaml` keeps the one it names until its digest is changed:
+Each push to `main` publishes a new image, but `daemonset.yaml` and `ai-triage.yaml` keep the one they name until its digest is changed in both:
 
 ```bash
 IMAGE=ghcr.io/azman0101/azman0101/aws-imds-packet-analyzer-k8s
@@ -132,7 +132,7 @@ kubectl logs -n eric -f job/imds-ai-triage-now
 ```
 
 Supply chain
-- The base image, and the images of `daemonset.yaml` and `k8s/`, are pinned by digest and the GitHub Actions by commit SHA. Dependabot proposes the updates, except for the analyzer image itself, see "Update the image".
+- The base image, and the images of `daemonset.yaml`, `ai-triage.yaml` and `k8s/`, are pinned by digest and the GitHub Actions by commit SHA. Dependabot proposes the updates, except for the analyzer image itself, see "Update the image".
 - Pull requests only build the image. Only pushes to `main` publish it, with an SBOM and a signed provenance attestation:
 
 ```bash
