@@ -28,14 +28,15 @@ jobs:
       - name: Unit tests
         run: python3 -m unittest discover -s tests -v
 
-  # Boots real Amazon Linux 2023 kernels. arm64 runners have no KVM: the VM is emulated there, which is slower.
+  # Boots the real kernels of Amazon Linux 2023 and Bottlerocket. arm64 runners have no KVM: the VM is emulated there, which is slower.
   integration:
     needs: test
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
-        kernel: [kernel, kernel6.12] # Amazon Linux 2023 packages: 6.1 and 6.12
+        # "kernel" is the 6.1 kernel of Amazon Linux 2023
+        kernel: [kernel, kernel6.12, kernel6.18, bottlerocket-6.1, bottlerocket-6.12, bottlerocket-6.18]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
