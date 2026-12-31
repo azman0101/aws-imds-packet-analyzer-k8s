@@ -130,6 +130,12 @@ System components, according to their default configuration:
 | AWS Load Balancer Controller | pod | Set `--aws-region` and `--aws-vpc-id` |
 | Karpenter | pod | Set `AWS_REGION`: it does not start without a region |
 
+`check-hop-limit.sh` lists the Ready EC2 nodes of a cluster with the hop limit of their instance, the wrong ones first. It needs `kubectl`, `jq` and the AWS CLI, only reads, and returns 1 if a node has a hop limit above 1 or accepts IMDSv1:
+
+```
+./check-hop-limit.sh ~/.kube/config
+```
+
 Only the IPv4 address of IMDS, `169.254.169.254`, is monitored: not `fd00:ec2::254`, which is disabled by default.
 
 Context of the calls
